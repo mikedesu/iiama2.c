@@ -49,16 +49,18 @@ docker run --rm -v "$PWD":/src -w /src devkitpro/devkitppc make   # same, no ins
 
 ## Controls
 
-| Button | Action |
-|---|---|
-| LEFT / RIGHT | Pick a prompt |
-| UP / DOWN | Temperature (0.0 = greedy, same story every time) |
-| + / - | Engine: CPU, split, or GPU (see below) |
-| A | Tell a story |
-| B | Stop mid-story |
-| 1 | Back to the menu (after a story) |
-| 2 | Save a screenshot to `SD:/llama/screenshot.bmp` |
-| HOME | Back to the Homebrew Channel |
+| Wii Remote | GameCube pad | Action |
+|---|---|---|
+| LEFT / RIGHT | D-pad LEFT / RIGHT | Pick a prompt |
+| UP / DOWN | D-pad UP / DOWN | Temperature (0.0 = greedy, same story every time) |
+| + / - | R / L | Engine: CPU, split, or GPU (see below) |
+| A | A | Tell a story |
+| B | B | Stop mid-story |
+| 1 | Y | Back to the menu (after a story) |
+| 2 | Z | Save a screenshot to `SD:/llama/screenshot.bmp` |
+| HOME | START | Back to the Homebrew Channel |
+
+A GameCube pad works in any port. While a story is being told it is read once per token, so on the slower engines hold B until the story stops.
 
 Prompts live in the `PROMPTS` array at the top of `source/main.c`.
 

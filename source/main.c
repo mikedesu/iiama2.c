@@ -9,6 +9,9 @@
 //   2             save a screenshot to SD:/llama/screenshot.bmp
 //   HOME          back to the Homebrew Channel
 //
+// A GameCube pad in any port works too: D-pad, A and B as above, R / L for + / -,
+// Y for 1 (back to the menu after a story), Z for 2, START for HOME.
+//
 // Expects SD:/llama/model.bin and SD:/llama/tokenizer.bin (made by
 // tools/export_wii.py). USB storage works too. If SD:/llama/bench.txt exists,
 // it runs every engine on the same greedy story, prints a comparison, and
@@ -85,6 +88,7 @@ static void apply_engine(LlmModel *m, int i) {
 static void init_video(void) {
     VIDEO_Init();
     WPAD_Init();
+    PAD_Init();
     rmode = VIDEO_GetPreferredMode(NULL);
     xfb = MEM_K0_TO_K1(SYS_AllocateFramebuffer(rmode));
     console_init(xfb, 20, 20, rmode->fbWidth, rmode->xfbHeight, rmode->fbWidth * VI_DISPLAY_PIX_SZ);
@@ -164,6 +168,30 @@ static int save_screenshot(const char *root) {
 }
 
 // ----------------------------------------------------------------------------
+// input
+
+// Buttons newly pressed on the Wii Remote or on a GameCube pad in any port, as WPAD_BUTTON_* bits.
+// With gc_held set, a GameCube button also counts for as long as it stays down (see on_token).
+static u32 buttons_down(int gc_held) {
+    static const u16 GC_MAP[][2] = {
+        {PAD_BUTTON_LEFT, WPAD_BUTTON_LEFT}, {PAD_BUTTON_RIGHT, WPAD_BUTTON_RIGHT},
+        {PAD_BUTTON_UP, WPAD_BUTTON_UP},     {PAD_BUTTON_DOWN, WPAD_BUTTON_DOWN},
+        {PAD_BUTTON_A, WPAD_BUTTON_A},       {PAD_BUTTON_B, WPAD_BUTTON_B},
+        {PAD_TRIGGER_R, WPAD_BUTTON_PLUS},   {PAD_TRIGGER_L, WPAD_BUTTON_MINUS},
+        {PAD_BUTTON_Y, WPAD_BUTTON_1},       {PAD_TRIGGER_Z, WPAD_BUTTON_2},
+        {PAD_BUTTON_START, WPAD_BUTTON_HOME},
+    };
+    WPAD_ScanPads();
+    PAD_ScanPads();
+    u32 down = WPAD_ButtonsDown(0);
+    u16 gc = 0;
+    for (int port = 0; port < PAD_CHANMAX; port++) gc |= gc_held ? PAD_ButtonsHeld(port) : PAD_ButtonsDown(port);
+    for (unsigned i = 0; i < sizeof(GC_MAP) / sizeof(GC_MAP[0]); i++)
+        if (gc & GC_MAP[i][0]) down |= GC_MAP[i][1];
+    return down;
+}
+
+// ----------------------------------------------------------------------------
 // callbacks for the inference code
 
 static unsigned long clock_ms(void) { return (unsigned long)ticks_to_millisecs(gettime()); }
@@ -186,8 +214,9 @@ static int on_token(const char *piece, void *user) {
     for (const char *c = piece; *c; c++) wrap_putc(*c);
     fflush(stdout);
     // let the player bail out mid-story
-    WPAD_ScanPads();
-    u32 down = WPAD_ButtonsDown(0);
+    // A GameCube pad is only read here, once per token, so a quick tap can fall between two reads
+    // on a slow engine: its buttons count while held.
+    u32 down = buttons_down(1);
     if (down & WPAD_BUTTON_HOME) exit(0);
     return (down & WPAD_BUTTON_B) ? 1 : 0;
 }
@@ -222,10 +251,9 @@ static void say(const char *fmt, ...) {
 // ----------------------------------------------------------------------------
 
 static void wait_for_home(void) {
-    printf("\n\n  Press HOME to return to the Homebrew Channel.\n");
+    printf("\n\n  Press HOME or START to return to the Homebrew Channel.\n");
     while (SYS_MainLoop()) {
-        WPAD_ScanPads();
-        if (WPAD_ButtonsDown(0) & WPAD_BUTTON_HOME) exit(0);
+        if (buttons_down(0) & WPAD_BUTTON_HOME) exit(0);
         VIDEO_WaitVSync();
     }
     exit(0);
@@ -281,8 +309,8 @@ static void draw_menu(const LlmModel *m, int prompt_idx, float temp, int engine)
            (unsigned long)(SYS_GetArena2Size() / 1024), g_gpu_note);
     printf("  Prompt  (LEFT/RIGHT):  < %s >\n", PROMPTS[prompt_idx][0] ? PROMPTS[prompt_idx] : "(surprise me)");
     printf("  Temperature (UP/DOWN): %.1f%s\n", temp, temp == 0.0f ? "  (greedy, same story every time)" : "");
-    printf("  Engine (+/-):          < %s >\n\n", ENGINES[engine].name);
-    printf("  A: tell a story    B: stop    2: screenshot    HOME: exit\n");
+    printf("  Engine (+/-, L/R):     < %s >\n\n", ENGINES[engine].name);
+    printf("  A: tell a story    B: stop    2/Z: screenshot    HOME/START: exit\n");
 }
 
 // ----------------------------------------------------------------------------
@@ -527,8 +555,7 @@ int main(int argc, char **argv) {
     draw_menu(&model, prompt_idx, temp, engine);
 
     while (SYS_MainLoop()) {
-        WPAD_ScanPads();
-        u32 down = WPAD_ButtonsDown(0);
+        u32 down = buttons_down(0);
         if (down & WPAD_BUTTON_HOME) break;
         if (down & WPAD_BUTTON_2) save_screenshot(root);
         if (down & (WPAD_BUTTON_LEFT | WPAD_BUTTON_RIGHT | WPAD_BUTTON_UP | WPAD_BUTTON_DOWN | WPAD_BUTTON_PLUS |
@@ -568,10 +595,9 @@ int main(int argc, char **argv) {
             else if (pos > 1 && ms > 0)
                 printf("\n\n  -- %d tokens, %.2f tok/s, %s --\n", pos, (pos - 1) * 1000.0 / ms, ENGINES[engine].name);
             print_gpu_stats(out_screen);
-            printf("  A: another story    1: back to menu    2: screenshot    HOME: exit\n");
+            printf("  A: another story    1/Y: menu    2/Z: screenshot    HOME/START: exit\n");
             while (SYS_MainLoop()) {
-                WPAD_ScanPads();
-                u32 d = WPAD_ButtonsDown(0);
+                u32 d = buttons_down(0);
                 if (d & WPAD_BUTTON_HOME) exit(0);
                 if (d & WPAD_BUTTON_1) { draw_menu(&model, prompt_idx, temp, engine); break; }
                 if (d & WPAD_BUTTON_2) save_screenshot(root);
