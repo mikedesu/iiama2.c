@@ -7,7 +7,7 @@
 // Controls
 //   LEFT / RIGHT  pick a prompt
 //   UP / DOWN     temperature. After a story: scroll it
-//   + / -         engine: CPU, split (GPU classifier), or GPU
+//   + / -         engine: CPU, split (GPU classifier), GPU fast or GPU exact
 //   A             tell a story
 //   B             stop the current story
 //   1             back to the menu after a story
@@ -387,23 +387,34 @@ static void tell_story(void) {
 
 // The finished story stays up. Returns 1 for another story, 0 for the menu.
 static int after_story(void) {
-    int state = telling.stopped ? STOPPED : DONE, scroll_held = 0;
-    for (int frame = 0;; frame++) {
+    int state = telling.stopped ? STOPPED : DONE, scroll_held = 0, scrolled = 0, shots = 0, next = -1;
+    for (int frame = 0; next < 0 && !quit; frame++) {
         draw_story(state, run.tokens, run.tok_s);
         if (frame == 0 && autoplay.on) {
             autoplay.on = 0;
             if (autoplay.screenshot) save_screen("ui_story.bmp");
-            if (autoplay.poweroff) leave();
+            if (autoplay.poweroff) quit = 1; // leave() turns the console off
         }
-        if (quit) leave();
-        if (pressed & BTN_A) return 1;
-        if (pressed & BTN_ONE) return 0;
-        if (pressed & BTN_TWO) screenshot_button();
+        if (pressed & BTN_A) next = 1;
+        else if (pressed & BTN_ONE) next = 0;
+        if (pressed & BTN_TWO) {
+            screenshot_button();
+            shots++;
+        }
         // One line per press, and after a third of a second a line every 4 frames while the button stays down.
         int step = (held & BTN_DOWN ? 1 : 0) - (held & BTN_UP ? 1 : 0);
-        if (step && (scroll_held == 0 || (scroll_held >= 20 && scroll_held % 4 == 0))) top += step;
+        if (step && (scroll_held == 0 || (scroll_held >= 20 && scroll_held % 4 == 0))) {
+            top += step;
+            scrolled++;
+        }
         scroll_held = step ? scroll_held + 1 : 0;
     }
+    if (quit) next = -1;
+    // for whoever reads the log: which of this screen's buttons got used
+    say("  afterwards: %d scroll steps, %d screenshots, then %s", scrolled, shots,
+        next == 1 ? "another story" : next == 0 ? "the menu" : "the exit");
+    if (next < 0) leave();
+    return next;
 }
 
 // ----------------------------------------------------------------------------
@@ -463,10 +474,7 @@ int main(int argc, char **argv) {
     say("%s", engine_gpu_note());
     log_memory("with the weights uploaded");
     if (autoplay.selftest) say("%s", engine_selftest());
-    if (engine < 0 || !engine_available(engine)) {
-        engine = ENGINE_COUNT - 1;
-        while (!engine_available(engine)) engine--; // the CPU engine is always there
-    }
+    if (engine < 0 || !engine_available(engine)) engine = engine_fastest();
 
     for (;;) {
         draw_menu();

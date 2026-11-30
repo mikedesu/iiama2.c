@@ -10,7 +10,7 @@
 #include "gx_matmul.h"
 #include "llm.h"
 
-// The console app's first three engines (source/main.c), in its order and with its names.
+// The console app's engines (source/main.c), in its order and with its names.
 static const struct {
     const char *name;
     int mode, out_mode;
@@ -20,7 +20,9 @@ static const struct {
     {"CPU", LLM_MODE_CPU, GXM_CLAMP8, 0.5f, 0},
     {"split (GPU classifier + CPU top-256)", LLM_MODE_SPLIT, GXM_CLAMP8, 0.5f, 256},
     {"GPU, fast (clamp8)", LLM_MODE_GPU, GXM_CLAMP8, 0.5f, 256},
+    {"GPU, exact (exact11)", LLM_MODE_GPU, GXM_EXACT11, 1.0f, 256},
 };
+#define GPU_FAST 2
 
 static LlmModel model;
 static LlmTokenizer tokenizer;
@@ -40,6 +42,12 @@ int engine_available(int engine) {
     if (ENGINES[engine].mode == LLM_MODE_SPLIT) return gpu_classifier;
     if (ENGINES[engine].mode == LLM_MODE_GPU) return gpu_classifier && gpu_layers;
     return 1;
+}
+
+int engine_fastest(void) {
+    int engine = GPU_FAST;
+    while (!engine_available(engine)) engine--; // the CPU engine is always there
+    return engine;
 }
 
 static void on_progress(size_t done, size_t total, void *user) {

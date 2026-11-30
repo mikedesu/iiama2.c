@@ -81,7 +81,7 @@ docker run --rm -v "$PWD":/src -w /src/ui devkitpro/devkitppc make   # produces 
 
 Copy `ui/iiama2-ui.dol` to `SD:/apps/iiama2-ui/boot.dol` along with `ui/meta.xml`. It reads the same `SD:/llama/model.bin` and `tokenizer.bin`.
 
-The controls are the console app's, with three differences: START on a GameCube pad has to be held for a second to exit, UP / DOWN scroll a finished story, and the engine list ends at GPU fast. While a story is told, the screen is redrawn four times a second and the controllers are read after every token.
+The controls are the console app's, with two differences: START on a GameCube pad has to be held for a second to exit, and UP / DOWN scroll a finished story. While a story is told, the screen is redrawn four times a second and the controllers are read after every token.
 
 raylib runs on devkitPro's SDL2 and on OpenGX, which implements OpenGL 1.x over GX. raylib and the matmuls take turns on the graphics chip: `ui/handover.c` puts raylib's GPU state back before every frame, and tells the engine to set its own again before its next matmul. On a real Wii a redraw of the story costs the engine 2 to 4 ms, a handover about 0.05 ms and a read of the controllers 0.035 ms. The 256-token story in the picture ran at 55.6 tok/s with 17 redraws and 238 reads, and would have run at 56.5 without them.
 

@@ -5,11 +5,9 @@
 
 #include <stddef.h>
 
-// Where the matmuls run. The console app has a fourth engine, "GPU, exact (exact11)". It is left out here
-// until it has run on a real Wii again: built against libogc 3.2.1 it ended in an alignment exception
-// there, which llm.c's attention code has a fix for that only Dolphin has seen. The first three have the
-// console app's numbers, so "engine N" in autoplay.txt means the same in both apps.
-#define ENGINE_COUNT 3
+// Where the matmuls run: the console app's four engines, with its numbers, so "engine N" in autoplay.txt
+// means the same in both apps.
+#define ENGINE_COUNT 4
 
 typedef void (*EngineProgressFn)(int percent);
 typedef int (*EnginePieceFn)(const char *piece, void *user); // return nonzero to stop the story
@@ -33,6 +31,7 @@ const char *engine_root(void);     // "sd:" or "usb:"
 int engine_context(void);          // the longest story the model can tell, in tokens
 const char *engine_name(int engine);
 int engine_available(int engine);
+int engine_fastest(void);          // of those available: GPU fast, else split, else the CPU
 const char *engine_model_note(void); // one line about the model, for the menu
 const char *engine_gpu_note(void);   // one line about the GPU setup
 const char *engine_gpu_stats(void);  // one line about the latest story's GPU work, "" if it had none
