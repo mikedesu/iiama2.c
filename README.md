@@ -66,6 +66,23 @@ Prompts live in the `PROMPTS` array at the top of `source/main.c`.
 
 To tell a story without touching the Wii Remote, put an `autoplay.txt` in `SD:/llama/`. Optional lines: `engine N` and `prompt N` (0-based, in menu order), `temp X`, and `screenshot` to save the screen as soon as the story ends. The Dolphin screenshot [below](#dolphin) is `engine 2`, `prompt 1`, `temp 0`, `screenshot`.
 
+## The raylib screen
+
+`ui/` builds a second app, `iiama2-ui.dol`: the same menu and engines, drawn with [raylib](https://www.raylib.com/) instead of the text console. The console app stays the place for the bench and the probes.
+
+```sh
+ui/fetch-raylib.sh                                                   # once: raylib 6.0's sources, into ui/vendor/
+docker run --rm -v "$PWD":/src -w /src/ui devkitpro/devkitppc make   # produces ui/iiama2-ui.dol
+```
+
+Copy `ui/iiama2-ui.dol` to `SD:/apps/iiama2-ui/boot.dol` along with `ui/meta.xml`. It reads the same `SD:/llama/model.bin` and `tokenizer.bin`.
+
+The controls are the console app's, with three differences: START on a GameCube pad has to be held for a second to exit, UP / DOWN scroll a finished story, and the engine list ends at GPU fast. While a story is told, the screen is redrawn four times a second and the controllers are read after every token.
+
+raylib runs on devkitPro's SDL2 and on OpenGX, which implements OpenGL 1.x over GX. raylib and the matmuls take turns on the graphics chip: `ui/handover.c` puts raylib's GPU state back before every frame, and tells the engine to set its own again before its next matmul. Measured on a real Wii with a test app, a redraw of the story costs the engine 2 to 4 ms and a handover about 0.05 ms, so four redraws a second take 1.5% off the speed. The UI app itself has only run in Dolphin so far.
+
+Every run writes `SD:/llama/ui_log.txt`: the model, free memory, and each story with its speed and what the redraws cost. `autoplay.txt` works as in the console app and knows more lines: `screenshot` saves `ui_loading.bmp`, `ui_menu.bmp` and `ui_story.bmp` on the way, and `poweroff` turns the console off after the story, which ends a headless Dolphin run. For tests there are `selftest` (logs the bench's selftest sums), `midshot N` (saves `ui_telling.bmp` at token N) and `stop N` (stops the story there, as B would).
+
 ## The GPU
 
 Each TEV stage computes `d ± lerp(a, b, c)` on 8-bit inputs, with an 11-bit signed register carried from stage to stage. Set it up right and that's a multiply-accumulate:
@@ -260,7 +277,7 @@ The first build matched the simulator bit for bit in Dolphin and told garbage st
 
 `psq_l` takes its data type from a GQR register. libogc 3.2.1 saves and restores those registers when it switches threads, but it saves them only when an interrupt takes a thread off the CPU. A thread that blocks by itself (`GX_DrawDone`, `VIDEO_WaitVSync`, a mutex) comes back with the GQRs it had at the last such interrupt. So a GQR has to be set right before the loop that uses it, with nothing that can block in between.
 
-The attention code used to set GQR7 once per token. That is enough while every wait before attention is a busy one, which holds for GPU fast in the console app. GPU exact waits in `GX_DrawDone` in every layer, and so does any engine in an app that also draws. The loads then read the int8 keys as floats. In Dolphin that gave a story of `<unk>` tokens with every selftest sum right. On a real Wii it is the likely cause of the alignment exception that GPU exact hits when built against libogc 3.2.1: the same loads, at addresses that are not multiples of 4. `llm.c` now sets GQR7 in every layer, right before attention. With that, GPU exact tells the simulator's story in Dolphin again. It has not run on a real Wii since.
+The attention code used to set GQR7 once per token. That is enough while every wait before attention is a busy one, which holds for GPU fast in the console app. GPU exact waits in `GX_DrawDone` in every layer, and so does any engine in an app that also draws, like the raylib screen. The loads then read the int8 keys as floats. In Dolphin that gave a story of `<unk>` tokens with every selftest sum right. On a real Wii it is the likely cause of the alignment exception that GPU exact hits when built against libogc 3.2.1: the same loads, at addresses that are not multiples of 4. `llm.c` now sets GQR7 in every layer, right before attention. With that, GPU exact tells the simulator's story in Dolphin again. It has not run on a real Wii since.
 
 ## How it was checked
 
@@ -290,6 +307,7 @@ Note that the default build sums each matmul row with 4 accumulators for speed, 
 | `source/dsp_probe.c`, `dsp_probe.ds` | The audio DSP probe and its microcode (built with `gcdsptool`). |
 | `source/main.c` | The Wii app: SD loading with a progress bar, prompt menu, engine switch, word-wrapped output, tok/s, bench mode, autoplay, screenshots. |
 | `Makefile` | devkitPPC build (stock devkitPro Wii template + libfat). |
+| `ui/` | The raylib screen, a second app: the screens (`main.c`), the handover between raylib and the GPU engine (`handover.c`), the story's word wrap (`story.c`) with a host test (`tests/`). |
 | `host/` | Desktop build of the same engine, for testing exported files on your PC or under `qemu-ppc`. |
 | `hbc/meta.xml` | Homebrew Channel listing. |
 | `tools/export_wii.py` | Converts a llama2.c checkpoint + tokenizer to big-endian files, optionally int8. Needs only numpy. |

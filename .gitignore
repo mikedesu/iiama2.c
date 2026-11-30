@@ -6,6 +6,9 @@ build/
 *.dol
 *.map
 
+# raylib's sources for the UI: ui/fetch-raylib.sh puts them here
+ui/vendor/
+
 # host test builds
 host/iiama2-host
 host/iiama2-host-ppc
