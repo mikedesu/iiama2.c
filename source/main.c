@@ -394,7 +394,8 @@ static void run_bench(LlmModel *m, LlmTokenizer *t, const char *root) {
     int steps = 64, poweroff = 0;
     int skip = 0; // "skip N": leave engine N (an index into ENGINES) out. A mode left with no engine skips its selftest too.
     float temp = 0.0f; // "temp X": after the greedy runs, every engine again sampling at X (top-p 0.9, seed 1)
-    int l2 = 0; // "l2enhance": then all of those runs once more, with libogc's L2Enhance() called before them
+    int l2 = 0; // "l2enhance": main() leaves the L2 cache as libogc set it up, and all of those runs come twice,
+                // without and then with libogc's L2Enhance()
     snprintf(path, sizeof(path), "%s/llama/bench.txt", root);
     FILE *f = fopen(path, "r");
     if (f) {
@@ -417,6 +418,7 @@ static void run_bench(LlmModel *m, LlmTokenizer *t, const char *root) {
     report("model: %.1fM params, dim %d, hidden %d, %d layers, vocab %d, %s group %d\n", param_count(m) / 1e6,
            m->c.dim, m->c.hidden_dim, m->c.n_layers, m->c.vocab_size, m->dtype == LLM_DTYPE_Q8 ? "int8" : "fp32", m->gs);
     report("%s\n", g_gpu_note);
+    report("L2Enhance: %s\n", l2 ? "off, then on for a second round of runs" : "on");
 
     if (g_gpu_cls) {
         // the same input tools/tev_sim checks against, exactly representable in float
@@ -445,9 +447,7 @@ static void run_bench(LlmModel *m, LlmTokenizer *t, const char *root) {
     LlmSampler s;
     int runs = N_ENGINES * (temp > 0.0f ? 2 : 1);
     for (int run = 0; run < runs * (l2 ? 2 : 1); run++) {
-        // The same runs again in the same boot, so nothing differs but the L2 cache's settings: its extra
-        // features (64-byte fetches, a second castout buffer, a second miss under way) that libogc leaves
-        // off and SDL's Wii main() turns on. The memory-bound loops are what they could speed up.
+        // The same runs again in the same boot, so nothing differs but the L2 cache's settings (see main).
         if (run == runs) L2Enhance();
         int e = run % N_ENGINES;
         float tp = run % runs < N_ENGINES ? 0.0f : temp;
@@ -492,6 +492,19 @@ static int file_exists(const char *root, const char *name) {
 }
 
 static int bench_requested(const char *root) { return file_exists(root, "bench.txt"); }
+
+// Whether bench.txt has a line that starts with `word`.
+static int bench_asks_for(const char *root, const char *word) {
+    char path[64], line[64];
+    int found = 0;
+    snprintf(path, sizeof(path), "%s/llama/bench.txt", root);
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    while (fgets(line, sizeof(line), f))
+        if (strncmp(line, word, strlen(word)) == 0) found = 1;
+    fclose(f);
+    return found;
+}
 
 static void run_probe(LlmModel *m, const char *root) {
     char path[64];
@@ -564,6 +577,10 @@ int main(int argc, char **argv) {
         }
     }
     setup_gpu(&model);
+    // The L2 cache's extra features: 64-byte fetches, a second castout buffer, a second miss under way.
+    // libogc leaves them off. On a real Wii they are worth 19% to the CPU engine and 5.5% to GPU fast, in
+    // the loops that stream memory. A bench with "l2enhance" measures both ways and makes this call itself.
+    if (!bench_asks_for(root, "l2enhance")) L2Enhance();
     if (file_exists(root, "probe.txt")) run_probe(&model, root);
     if (bench_requested(root)) run_bench(&model, &tok, root);
 

@@ -190,7 +190,7 @@ libogc's `L2Enhance()` turns on three features of the Wii's L2 cache that are of
 | split | 25.38 | 29.49 | +16.2% |
 | GPU, fast | 62.19 | 65.62 | +5.5% |
 
-The loops that stream memory are the ones that gain: the CPU's int8 matmuls went from 76.6 to 64.2 ms a token, and GPU fast's readback from 324 to 289 ms for 64 tokens. Loops on small buffers, like softmax and SiLU, stayed where they were. An app built on SDL has this on already, since SDL's Wii `main()` calls `L2Enhance()`. The console app does not call it yet, so the other tables here are without it.
+The loops that stream memory are the ones that gain: the CPU's int8 matmuls went from 76.6 to 64.2 ms a token, and GPU fast's readback from 324 to 289 ms for 64 tokens. Loops on small buffers, like softmax and SiLU, stayed where they were. An app built on SDL has this on already, since SDL's Wii `main()` calls `L2Enhance()`. The console app calls it once the model is loaded, and its bench says so in its output. The other tables here were measured before that, without it.
 
 #### Own exp and a cheaper sampler
 
@@ -227,7 +227,7 @@ The output layer is the biggest piece: 4.3 ms of GPU time where the TEV alone wo
 
 ## Running it on a real Wii
 
-Put an empty `bench.txt` in `SD:/llama/` and the app runs every engine on the same greedy story at boot. It shows tok/s, the GPU time split (issuing, waiting, reading back) and a per-token profile on screen, and writes the same to `SD:/llama/bench_out.txt`. A `steps N` line in `bench.txt` sets the story length (default 64), `temp X` runs every engine again sampling at that temperature, and `skip N` leaves engine N out (0-based, in menu order). `l2enhance` runs everything once more after a call to libogc's `L2Enhance()`, which turns on extra features of the L2 cache: the same build in the same boot, with and without them. `skip 3` leaves out GPU exact and its selftest, for a console where that engine crashes. Delete `bench.txt` to get the normal menu back. To check a bench run against the simulator:
+Put an empty `bench.txt` in `SD:/llama/` and the app runs every engine on the same greedy story at boot. It shows tok/s, the GPU time split (issuing, waiting, reading back) and a per-token profile on screen, and writes the same to `SD:/llama/bench_out.txt`. A `steps N` line in `bench.txt` sets the story length (default 64), `temp X` runs every engine again sampling at that temperature, and `skip N` leaves engine N out (0-based, in menu order). `l2enhance` holds back the app's call to libogc's `L2Enhance()`, which turns on extra features of the L2 cache, and then runs everything twice: the same build in the same boot, without and with them. `skip 3` leaves out GPU exact and its selftest, for a console where that engine crashes. Delete `bench.txt` to get the normal menu back. To check a bench run against the simulator:
 
 ```sh
 uv run tools/tev_sim/check_dolphin.py models/stories15M.bin models/tokenizer.bin bench_out.txt
