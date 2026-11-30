@@ -66,6 +66,10 @@ void wii_free_memory(unsigned *mem1_kb, unsigned *mem2_kb) {
 
 void wii_poweroff(void) { SYS_ResetSystem(SYS_POWEROFF, 0, 0); }
 
+int wii_progressive(void) {
+    return (VIDEO_GetPreferredMode(NULL)->viTVMode & 3) == VI_PROGRESSIVE; // the mode SDL picked too
+}
+
 // ----------------------------------------------------------------------------
 // the screen buffer
 

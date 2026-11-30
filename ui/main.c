@@ -47,7 +47,7 @@
 #define NOTE_MS 3000
 #define EXIT_HINT "HOME, or hold START: exit"
 
-static const Color BACKGROUND = {8, 8, 20, 255};
+static const Color BACKGROUND = {0, 0, 0, 255}; // solid black, and no effects on it: this screen is for reading
 
 // Where things sit, from the top of the screen down. The first set is for raylib's built-in font, the second
 // for a font from the card, whose lines are taller (text.c has the sizes of both).
@@ -431,9 +431,11 @@ static void tell_story(void) {
 
 // The finished story stays up. Returns 1 for another story, 0 for the menu.
 static int after_story(void) {
-    int state = telling.stopped ? STOPPED : DONE, scroll_held = 0, scrolled = 0, shots = 0, next = -1;
+    int state = telling.stopped ? STOPPED : DONE, scroll_held = 0, scrolled = 0, shots = 0, next = -1, frames = 0;
+    unsigned long start = wii_clock_ms();
     for (int frame = 0; next < 0 && !quit; frame++) {
         draw_story(state, run.tokens, run.tok_s);
+        frames++;
         if (frame == 0 && autoplay.on) {
             autoplay.on = 0;
             if (autoplay.screenshot) save_screen("ui_story.bmp");
@@ -455,9 +457,11 @@ static int after_story(void) {
         scroll_held = step ? scroll_held + 1 : 0;
     }
     if (quit) next = -1;
-    // for whoever reads the log: which of this screen's buttons got used
-    say("  afterwards: %d scroll steps, %d screenshots, then %s", scrolled, shots,
-        next == 1 ? "another story" : next == 0 ? "the menu" : "the exit");
+    // for whoever reads the log: which of this screen's buttons got used, and whether its frames kept up with
+    // the TV's 60 a second (16.7 ms each)
+    say("  afterwards: %d scroll steps, %d screenshots, then %s | %d frames, %.1f ms each", scrolled, shots,
+        next == 1 ? "another story" : next == 0 ? "the menu" : "the exit", frames,
+        frames ? (wii_clock_ms() - start) / (double)frames : 0.0);
     if (next < 0) leave();
     return next;
 }
@@ -527,6 +531,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     HideCursor(); // SDL draws a pointer into the frame whenever a Wii Remote points at the screen
+    say("video: %s", wii_progressive() ? "whole frames (480p)" : "fields (480i)");
     read_buttons();
     if (!found) fail(engine_error());
 

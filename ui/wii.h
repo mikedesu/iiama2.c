@@ -33,6 +33,9 @@ void wii_free_memory(unsigned *mem1_kb, unsigned *mem2_kb);
 // Saves what the TV shows after the latest EndDrawing() as a 24-bit BMP. Returns nonzero on failure.
 int wii_save_screen(const char *path);
 
+// Whether the TV gets whole frames (480p), and not two fields of every other line (480i).
+int wii_progressive(void);
+
 void wii_poweroff(void);
 
 #endif
