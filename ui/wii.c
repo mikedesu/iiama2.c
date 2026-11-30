@@ -70,6 +70,18 @@ int wii_progressive(void) {
     return (VIDEO_GetPreferredMode(NULL)->viTVMode & 3) == VI_PROGRESSIVE; // the mode SDL picked too
 }
 
+const char *wii_video_note(void) {
+    static char note[200];
+    const GXRModeObj *mode = VIDEO_GetPreferredMode(NULL);
+    snprintf(note, sizeof(note),
+             "the console's settings: TV resolution %s, a %s picture | component cable: %s | "
+             "the mode: %dx%d drawn, %dx%d sent, as %dx%d",
+             CONF_GetProgressiveScan() > 0 ? "480p" : "480i", CONF_GetAspectRatio() == CONF_ASPECT_16_9 ? "16:9" : "4:3",
+             VIDEO_HaveComponentCable() ? "found" : "not found", mode->fbWidth, mode->efbHeight, mode->fbWidth,
+             mode->xfbHeight, mode->viWidth, mode->viHeight);
+    return note;
+}
+
 // ----------------------------------------------------------------------------
 // the screen buffer
 

@@ -34,6 +34,7 @@ const char *engine_root(void);     // "sd:" or "usb:"
 const char *engine_folder(void);   // "" for the card's own model, "NAME/" for the one model.txt picked
 int engine_context(void);          // the longest story the model can tell, in tokens
 const char *engine_name(int engine);
+const char *engine_short_name(int engine); // for a table: "GPU fast"
 int engine_available(int engine);
 int engine_fastest(void);          // of those available: GPU fast, else split, else the CPU
 const char *engine_model_note(void); // one line about the model, for the menu
@@ -44,7 +45,9 @@ const char *engine_gpu_stats(void);  // one line about the latest story's GPU wo
 // tools/tev_sim/check_dolphin.py knows what they have to be.
 const char *engine_selftest(void);
 
-// Tells a story until the model's context is full, the model ends it, or on_piece returns nonzero.
-void engine_tell(int engine, const char *prompt, float temperature, EnginePieceFn on_piece, void *user, EngineRun *run);
+// Tells a story until it has `steps` tokens (0: until the model's context is full), the model ends it, or
+// on_piece returns nonzero.
+void engine_tell(int engine, const char *prompt, float temperature, int steps, EnginePieceFn on_piece, void *user,
+                 EngineRun *run);
 
 #endif

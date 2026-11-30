@@ -35,6 +35,9 @@ int wii_save_screen(const char *path);
 
 // Whether the TV gets whole frames (480p), and not two fields of every other line (480i).
 int wii_progressive(void);
+// One line for the log about why: what the console is set to, and whether it sees a component cable. It
+// sends whole frames only with both.
+const char *wii_video_note(void);
 
 void wii_poweroff(void);
 

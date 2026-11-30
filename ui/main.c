@@ -10,7 +10,8 @@
 //   + / -         engine: CPU, split (GPU classifier), GPU fast or GPU exact
 //   A             tell a story
 //   B             stop the current story
-//   1             back to the menu after a story
+//   1             back to the menu after a story. In the menu, when the card has pictures for a portrait:
+//                 the demo, where every engine tells the same short story and a table shows their speeds
 //   2             save a screenshot to SD:/llama/screenshot_001.bmp, then _002 and so on
 //   HOME          back to the Homebrew Channel
 //
@@ -49,6 +50,7 @@
 #define EXIT_HINT "HOME, or hold START: exit"
 
 static const Color BACKGROUND = {0, 0, 0, 255}; // solid black, and no effects on it: this screen is for reading
+static const Color BAND = {40, 40, 40, 255};    // behind the fastest engine's row in the demo's table
 
 // Where things sit, from the top of the screen down. BUILTIN_FONT is for raylib's built-in font. For a font
 // from the card the numbers are worked out from its line heights, in card_font_layout().
@@ -159,7 +161,7 @@ static int temperature = 8; // in tenths, 0 to 15
 
 // autoplay.txt, see read_autoplay.
 static struct {
-    int on, screenshot, poweroff, selftest, midshot, stop, shots;
+    int on, screenshot, poweroff, selftest, midshot, stop, shots, demo;
 } autoplay;
 
 // ----------------------------------------------------------------------------
@@ -326,16 +328,24 @@ static void draw_portrait_panel(int picture, const char *word, Color color, cons
     text_draw(TEXT_BODY, line, x + PANEL_PAD, box_y + 7 + text_height(TEXT_SMALL) + 3, RAYWHITE);
 }
 
-// Under the panels: how much of the model's context the story has used, and the temperature it is told at.
-static void draw_context_bar(int tokens) {
-    int y = PANEL_BOTTOM + 10, context = engine_context(), x = MARGIN + 100, w = 300;
-    if (tokens > context) tokens = context;
-    text_draw(TEXT_SMALL, TextFormat("TOKENS %d/%d", tokens, context), MARGIN, y, GRAY);
+// Under the panels: a bar that is full at `total`, with a label in front of it and its percentage behind it, and
+// on the right the temperature the story is told at.
+static void draw_bar(const char *label, int filled, int total, double told_at) {
+    int y = PANEL_BOTTOM + 10, x = MARGIN + 100, w = 300;
+    if (filled > total) filled = total;
+    text_draw(TEXT_SMALL, label, MARGIN, y, GRAY);
     draw_box(x, y + 1, w, 10);
-    DrawRectangle(x + 2, y + 3, (w - 4) * tokens / context, 6, GREEN);
-    text_draw(TEXT_SMALL, TextFormat("%d%%", 100 * tokens / context), x + w + 10, y, GRAY);
-    const char *told_at = TextFormat("TEMPERATURE %.1f", temperature / 10.0);
-    text_draw(TEXT_SMALL, told_at, SCREEN_W - MARGIN - text_width(TEXT_SMALL, told_at), y, GRAY);
+    DrawRectangle(x + 2, y + 3, (w - 4) * filled / total, 6, GREEN);
+    text_draw(TEXT_SMALL, TextFormat("%d%%", 100 * filled / total), x + w + 10, y, GRAY);
+    const char *right = TextFormat("TEMPERATURE %.1f", told_at);
+    text_draw(TEXT_SMALL, right, SCREEN_W - MARGIN - text_width(TEXT_SMALL, right), y, GRAY);
+}
+
+// How much of the model's context the story has used.
+static void draw_context_bar(int tokens) {
+    int context = engine_context();
+    if (tokens > context) tokens = context;
+    draw_bar(TextFormat("TOKENS %d/%d", tokens, context), tokens, context, temperature / 10.0);
 }
 
 // The model's size, which is how engine_model_note() begins: "15.2M params".
@@ -442,7 +452,7 @@ static void draw_menu(void) {
     draw_option(2, left, right, "ENGINE", "+ / -   or   R / L", TextFormat("<  %s  >", engine_name(engine)));
 
     text_draw(TEXT_BODY, "A: tell a story", left, at->go_y, YELLOW);
-    draw_hints("", "2 / Z: screenshot\t" EXIT_HINT);
+    draw_hints(panels ? "1 / Y: every engine in turn, and a table of their speeds" : "", "2 / Z: screenshot\t" EXIT_HINT);
     end_frame();
 }
 
@@ -516,8 +526,13 @@ static void draw_story(int state, int tokens, double tok_s) {
     end_frame();
 }
 
-// What telling the story cost besides the engine's own work.
+// The story being told: who draws it, and what telling it cost besides the engine's own work.
 static struct {
+    void (*show)(int tokens, double tok_s); // puts the story so far on the screen: the story's screen, or the demo's
+    const char *shot_name;           // autoplay's "midshot": the screen is saved under this name ...
+    int shot_at;                     // ... once the story has this many pieces. 0: never
+    int stop_at;                     // autoplay's "stop": the story is stopped at this many pieces. 0: never
+    unsigned long called_ms;         // when the engine was asked for the story
     int pieces;                      // so far
     unsigned long first_ms;          // when the first piece came. The speed counts from there, as the engine's does
     unsigned long drawn_ms;          // when the story was last redrawn
@@ -536,7 +551,7 @@ static int on_piece(const char *piece, void *user) {
     if (telling.pieces++ == 0) telling.first_ms = now;
     int redraw = telling.pieces == 1 || now - telling.drawn_ms >= REDRAW_MS;
     if (redraw) {
-        draw_story(TELLING, telling.pieces, now > telling.first_ms ? (telling.pieces - 1) * 1000.0 / (now - telling.first_ms) : 0.0);
+        telling.show(telling.pieces, now > telling.first_ms ? (telling.pieces - 1) * 1000.0 / (now - telling.first_ms) : 0.0);
     } else {
         // Between redraws only the controllers are read, so that a short tap on B is not missed.
         PollInputEvents();
@@ -551,26 +566,33 @@ static int on_piece(const char *piece, void *user) {
         telling.polls++;
         telling.poll_us += us;
     }
-    if (redraw && autoplay.on && autoplay.midshot && telling.pieces >= autoplay.midshot && !telling.midshot_done) {
+    if (redraw && telling.shot_at && telling.pieces >= telling.shot_at && !telling.midshot_done) {
         telling.midshot_done = 1;
-        save_screen("ui_telling.bmp");
+        save_screen(telling.shot_name);
     }
     if (redraw) telling.drawn_ms = wii_clock_ms();
-    if ((pressed & BTN_B) || (autoplay.on && autoplay.stop && telling.pieces >= autoplay.stop)) telling.stopped = 1;
+    if ((pressed & BTN_B) || (telling.stop_at && telling.pieces >= telling.stop_at)) telling.stopped = 1;
     return telling.stopped || quit != NULL;
 }
 
 static int stories;
 static EngineRun run; // the latest story's
 
+static void show_story(int tokens, double tok_s) { draw_story(TELLING, tokens, tok_s); }
+
 static void tell_story(void) {
     story_clear(&story);
     memset(&telling, 0, sizeof(telling));
+    telling.show = show_story;
+    telling.shot_name = "ui_telling.bmp";
+    telling.shot_at = autoplay.on ? autoplay.midshot : 0;
+    telling.stop_at = autoplay.on ? autoplay.stop : 0;
     say("story %d: engine %d \"%s\", prompt \"%s\", temperature %.1f", ++stories, engine, engine_name(engine),
         PROMPTS[prompt_index], temperature / 10.0);
     SDL_GL_SetSwapInterval(0);   // no wait for the TV's next frame: the story should not stall on it
     draw_story(TELLING, 0, 0.0); // the screen changes at once, though the first piece can take a while
-    engine_tell(engine, PROMPTS[prompt_index], temperature / 10.0f, on_piece, NULL, &run);
+    telling.called_ms = wii_clock_ms();
+    engine_tell(engine, PROMPTS[prompt_index], temperature / 10.0f, 0, on_piece, NULL, &run);
     SDL_GL_SetSwapInterval(1);
     if (run.tokens < 0) fail(engine_error());
 
@@ -624,6 +646,204 @@ static int after_story(void) {
 }
 
 // ----------------------------------------------------------------------------
+// the demo: every engine tells the same short story, and a table shows their speeds
+
+#define DEMO_TOKENS 64 // a story's length here, the console app's bench's
+
+enum { DEMO_RUNNING, DEMO_DONE, DEMO_STOPPED };
+
+typedef struct {
+    int ran; // the row has its numbers
+    int tokens;
+    unsigned long first_ms; // from asking the engine for the story to its first token
+    double tok_s;
+} DemoRow;
+
+static struct {
+    DemoRow rows[ENGINE_COUNT]; // the CPU's is the first: the others' time for a token is compared with its
+    int engines, done;          // how many engines there are, and how many have told their story
+    int now;                    // the engine at work, or the one that was stopped
+    int best;                   // the row with the most tokens a second so far, -1 before the first
+    int told;                   // tokens of the engines that are done
+    int shot;                   // autoplay's midshot is taken
+} demo;
+
+// A number of the table. It ends at x.
+static void draw_cell(const char *text, int x, int y, Color color) {
+    text_draw(TEXT_BODY, text, x - text_width(TEXT_BODY, text), y, color);
+}
+
+// The left panel has the table and, under it, the story of the engine at work. `tokens` and `tok_s` are that
+// story's so far.
+static void draw_demo(int state, int tokens, double tok_s) {
+    static const char *const STATES[] = {"bench", "results", "stopped"};
+    static const char *const HEADINGS[] = {"1ST MS", "TOK/S", "D MS", "N"};
+    static const int ENDS[] = {19, 29, 38, 45}; // where each column ends, in letters from the left
+    int small = text_height(TEXT_SMALL), body = text_height(TEXT_BODY), letter = text_width(TEXT_BODY, "0");
+    int left = at->story_x, right = MARGIN + LEFT_PANEL_W - PANEL_PAD;
+
+    begin_frame();
+    draw_panel_title(STATES[state], state == DEMO_RUNNING ? YELLOW : GRAY);
+    draw_box(MARGIN, PANEL_TOP, LEFT_PANEL_W, PANEL_BOTTOM - PANEL_TOP);
+    text_draw(TEXT_BODY, TextFormat("Every engine, %d tokens each, greedy", DEMO_TOKENS), left, PANEL_TOP + 6, GREEN);
+    DrawRectangle(left, at->story_rule_y, right - left, 1, DARKGRAY);
+
+    int y = at->story_rule_y + 6;
+    text_draw(TEXT_SMALL, "ENGINE", left, y, GRAY);
+    for (int c = 0; c < 4; c++)
+        text_draw(TEXT_SMALL, HEADINGS[c], left + ENDS[c] * letter - text_width(TEXT_SMALL, HEADINGS[c]), y, GRAY);
+    y += small + 4;
+    for (int e = 0; e < ENGINE_COUNT; e++) {
+        if (!engine_available(e)) continue;
+        const DemoRow *row = &demo.rows[e];
+        int at_work = state == DEMO_RUNNING && e == demo.now;
+        Color color = row->ran ? RAYWHITE : at_work ? YELLOW : GRAY;
+        if (row->ran && e == demo.best) DrawRectangle(left - 3, y - 1, right - left + 6, body + 2, BAND);
+        text_draw(TEXT_BODY, engine_short_name(e), left, y, color);
+        if (row->ran) {
+            draw_cell(TextFormat("%lu", row->first_ms), left + ENDS[0] * letter, y, color);
+            draw_cell(TextFormat("%.2f", row->tok_s), left + ENDS[1] * letter, y, e == demo.best ? GREEN : color);
+            // how many ms a token takes more or less than the CPU's
+            double base = demo.rows[0].tok_s;
+            double d_ms = e > 0 && row->tok_s > 0.0 && base > 0.0 ? 1000.0 / row->tok_s - 1000.0 / base : 0.0;
+            Color d_color = d_ms <= -0.05 ? GREEN : d_ms >= 0.05 ? YELLOW : color;
+            if (e == 0) draw_cell("base", left + ENDS[2] * letter, y, GRAY);
+            else draw_cell(TextFormat("%+.1f", d_ms), left + ENDS[2] * letter, y, d_color);
+            draw_cell(TextFormat("%d", row->tokens), left + ENDS[3] * letter, y, color);
+        } else if (at_work && tokens > 0) {
+            draw_cell(TextFormat("%lu", telling.first_ms - telling.called_ms), left + ENDS[0] * letter, y, color);
+            draw_cell(TextFormat("%.2f", tok_s), left + ENDS[1] * letter, y, color);
+            draw_cell(TextFormat("%d", tokens), left + ENDS[3] * letter, y, color);
+        } else if (state == DEMO_STOPPED && e == demo.now) {
+            draw_cell("stopped", left + ENDS[3] * letter, y, GRAY);
+        }
+        y += body + 3;
+    }
+    DrawRectangle(left, y + 2, right - left, 1, DARKGRAY);
+    y += 8;
+
+    int lines = story_wrap(&story, at->story_w, measure), rows = (PANEL_BOTTOM - 6 - y) / at->row_h;
+    int first = lines > rows ? lines - rows : 0; // too long for the room: its end shows
+    for (int i = 0; i < rows && first + i < lines; i++) {
+        char line[256];
+        story_line(&story, first + i, line, sizeof(line));
+        text_draw(TEXT_BODY, line, left, y + i * at->row_h, RAYWHITE);
+    }
+
+    const char *fastest =
+        demo.best < 0 ? "" : TextFormat("%s, %.2f tok/s", engine_short_name(demo.best), demo.rows[demo.best].tok_s);
+    if (state == DEMO_RUNNING) {
+        const char *which = TextFormat("ENGINE %d OF %d", demo.done + 1, demo.engines);
+        draw_portrait_panel(1, which, YELLOW, TextFormat("%.1f tok/s", tok_s));
+    } else if (state == DEMO_DONE) {
+        draw_portrait_panel(2, "BEST", GREEN, fastest);
+    } else {
+        draw_portrait_panel(0, "STOPPED", GRAY, fastest);
+    }
+    int total = demo.engines * DEMO_TOKENS, filled = state == DEMO_DONE ? total : demo.told + tokens;
+    draw_bar(TextFormat("ENGINES %d/%d", demo.done, demo.engines), filled, total, 0.0);
+
+    if (state == DEMO_RUNNING) draw_hints("", "B: stop\t" EXIT_HINT);
+    else draw_hints("A: again\t1 / Y: menu", "2 / Z: screenshot\t" EXIT_HINT);
+    end_frame();
+}
+
+static void show_demo(int tokens, double tok_s) { draw_demo(DEMO_RUNNING, tokens, tok_s); }
+
+// Every engine in turn, the CPU first. Returns how it ended: DEMO_DONE or DEMO_STOPPED.
+static int run_demo(void) {
+    static int demos;
+    static char cpu_story[1024]; // for the log: how long the other engines tell the CPU's story
+    memset(&demo, 0, sizeof(demo));
+    demo.best = -1;
+    for (int e = 0; e < ENGINE_COUNT; e++) demo.engines += engine_available(e);
+    say("demo %d: %d engines, prompt \"%s\", %d tokens each, greedy", ++demos, demo.engines, PROMPTS[prompt_index],
+        DEMO_TOKENS);
+    SDL_GL_SetSwapInterval(0); // as for a story: no wait for the TV's next frame
+
+    int state = DEMO_DONE;
+    for (int e = 0; e < ENGINE_COUNT; e++) {
+        if (!engine_available(e)) continue;
+        demo.now = e;
+        story_clear(&story);
+        memset(&telling, 0, sizeof(telling));
+        telling.show = show_demo;
+        telling.shot_name = "ui_demo_running.bmp";
+        // autoplay's "midshot N" and "stop N" count all the demo's tokens: they can fall into any engine's story
+        if (autoplay.on && !demo.shot && autoplay.midshot > demo.told) telling.shot_at = autoplay.midshot - demo.told;
+        if (autoplay.on && autoplay.stop > demo.told) telling.stop_at = autoplay.stop - demo.told;
+        draw_demo(DEMO_RUNNING, 0, 0.0);
+        telling.called_ms = wii_clock_ms();
+        engine_tell(e, PROMPTS[prompt_index], 0.0f, DEMO_TOKENS, on_piece, NULL, &run);
+        if (run.tokens < 0) fail(engine_error());
+        demo.shot |= telling.midshot_done;
+        if (telling.stopped || quit) {
+            say("  engine %d \"%s\": stopped by the player after %d tokens", e, engine_name(e), run.tokens);
+            state = DEMO_STOPPED;
+            break;
+        }
+
+        DemoRow *row = &demo.rows[e];
+        row->ran = 1;
+        row->tokens = run.tokens;
+        row->tok_s = run.tok_s;
+        row->first_ms = telling.pieces ? telling.first_ms - telling.called_ms : 0;
+        if (demo.best < 0 || row->tok_s > demo.rows[demo.best].tok_s) demo.best = e;
+        demo.done++;
+        demo.told += run.tokens;
+
+        double ui_ms = (telling.redraw_us + telling.poll_us) / 1000.0;
+        say("  engine %d \"%s\": %d tokens, the first after %lu ms, then %lu ms, %.2f tok/s", e, engine_name(e), run.tokens,
+            row->first_ms, run.gen_ms, run.tok_s);
+        if (engine_gpu_stats()[0]) say("    %s", engine_gpu_stats());
+        say("    redraws: %d, %.2f ms each, worst %.2f ms | the engine without the screen and the controllers: %.2f tok/s",
+            telling.redraws, telling.redraws ? telling.redraw_us / 1000.0 / telling.redraws : 0.0, telling.worst_us / 1000.0,
+            run.tokens > 1 && run.gen_ms > ui_ms ? (run.tokens - 1) * 1000.0 / (run.gen_ms - ui_ms) : 0.0);
+        if (e == 0) {
+            snprintf(cpu_story, sizeof(cpu_story), "%.*s", (int)sizeof(cpu_story) - 1, story.text);
+        } else {
+            int same = 0;
+            while (cpu_story[same] && cpu_story[same] == story.text[same]) same++;
+            if (!cpu_story[same] && !story.text[same]) say("    the CPU's story, letter for letter");
+            else say("    the CPU's story for the first %d of %d letters", same, story.len);
+        }
+        log_text("    text: ", story.text);
+    }
+    SDL_GL_SetSwapInterval(1);
+    if (demo.best >= 0)
+        say("  the fastest: \"%s\", %.2f tok/s", engine_name(demo.best), demo.rows[demo.best].tok_s);
+    return state;
+}
+
+// The table stays up. Returns 1 for another run, 0 for the menu.
+static int after_demo(int state) {
+    int shots = 0, next = -1, frames = 0;
+    unsigned long start = wii_clock_ms();
+    for (int frame = 0; next < 0 && !quit; frame++) {
+        draw_demo(state, 0, 0.0);
+        frames++;
+        if (frame == 0 && autoplay.on) {
+            autoplay.on = 0;
+            if (autoplay.screenshot) save_screen("ui_demo.bmp");
+            for (; shots < autoplay.shots; shots++) screenshot_button();
+            if (autoplay.poweroff && !quit) quit = BY_AUTOPLAY; // leave() turns the console off
+        }
+        if (pressed & BTN_A) next = 1;
+        else if (pressed & BTN_ONE) next = 0;
+        if (pressed & BTN_TWO) {
+            screenshot_button();
+            shots++;
+        }
+    }
+    if (quit) next = -1;
+    say("  afterwards: %d screenshots, then %s | %d frames, %.1f ms each", shots,
+        next == 1 ? "the demo again" : next == 0 ? "the menu" : "the exit", frames,
+        frames ? (wii_clock_ms() - start) / (double)frames : 0.0);
+    if (next < 0) leave();
+    return next;
+}
+
+// ----------------------------------------------------------------------------
 
 // The font is optional, and it comes last: by now the weights have the MEM1 they need, and what the font
 // asks for comes from MEM2 (see text.h). So the screens before the menu are in raylib's built-in font.
@@ -668,7 +888,9 @@ static void load_portraits(void) {
 // the story has ended. "poweroff" then turns the console off, which ends a run in the Dolphin emulator.
 // For tests: "selftest" logs the sums of the bench's GPU selftest before the menu comes up, "midshot N"
 // also saves ui_telling.bmp once that story has N tokens, "stop N" stops it there as B would, and "shots N"
-// presses the screenshot button N times on the finished story.
+// presses the screenshot button N times on the finished story. "demo" runs the demo in the story's place: its
+// pictures are ui_demo_running.bmp and ui_demo.bmp, and the N of "midshot" and "stop" counts the tokens of all
+// its engines together.
 static void read_autoplay(void) {
     char line[64];
     FILE *f = fopen(card_path("autoplay.txt"), "r");
@@ -686,6 +908,7 @@ static void read_autoplay(void) {
         if (strncmp(line, "screenshot", 10) == 0) autoplay.screenshot = 1;
         if (strncmp(line, "poweroff", 8) == 0) autoplay.poweroff = 1;
         if (strncmp(line, "selftest", 8) == 0) autoplay.selftest = 1;
+        if (strncmp(line, "demo", 4) == 0) autoplay.demo = 1;
     }
     fclose(f);
 }
@@ -707,6 +930,7 @@ int main(int argc, char **argv) {
     }
     HideCursor(); // SDL draws a pointer into the frame whenever a Wii Remote points at the screen
     say("video: %s", wii_progressive() ? "whole frames (480p)" : "fields (480i)");
+    say("video: %s", wii_video_note());
     read_buttons();
     if (!found) fail(engine_error());
 
@@ -725,14 +949,25 @@ int main(int argc, char **argv) {
     load_font();
     load_portraits();
     if (engine < 0 || !engine_available(engine)) engine = engine_fastest();
+    if (autoplay.demo && !panels) {
+        say("autoplay: no demo without the portrait's pictures, so a story");
+        autoplay.demo = 0;
+    }
 
     for (;;) {
         draw_menu();
         if (quit) leave();
         menu_buttons();
-        if (!(pressed & BTN_A) && !autoplay.on) continue;
+        // the demo's table is made for the panels
+        int story_wanted = autoplay.on ? !autoplay.demo : (pressed & BTN_A) != 0;
+        int demo_wanted = panels && (autoplay.on ? autoplay.demo : (pressed & BTN_ONE) != 0);
+        if (!story_wanted && !demo_wanted) continue;
         if (autoplay.on && autoplay.screenshot) save_screen("ui_menu.bmp");
-        do tell_story();
-        while (after_story());
+        if (demo_wanted) {
+            while (after_demo(run_demo())) {}
+        } else {
+            do tell_story();
+            while (after_story());
+        }
     }
 }

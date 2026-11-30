@@ -13,15 +13,15 @@
 
 // The console app's engines (source/main.c), in its order and with its names.
 static const struct {
-    const char *name;
+    const char *name, *short_name;
     int mode, out_mode;
     float headroom;
     int rescore_k;
 } ENGINES[ENGINE_COUNT] = {
-    {"CPU", LLM_MODE_CPU, GXM_CLAMP8, 0.5f, 0},
-    {"split (GPU classifier + CPU top-256)", LLM_MODE_SPLIT, GXM_CLAMP8, 0.5f, 256},
-    {"GPU, fast (clamp8)", LLM_MODE_GPU, GXM_CLAMP8, 0.5f, 256},
-    {"GPU, exact (exact11)", LLM_MODE_GPU, GXM_EXACT11, 1.0f, 256},
+    {"CPU", "CPU", LLM_MODE_CPU, GXM_CLAMP8, 0.5f, 0},
+    {"split (GPU classifier + CPU top-256)", "split", LLM_MODE_SPLIT, GXM_CLAMP8, 0.5f, 256},
+    {"GPU, fast (clamp8)", "GPU fast", LLM_MODE_GPU, GXM_CLAMP8, 0.5f, 256},
+    {"GPU, exact (exact11)", "GPU exact", LLM_MODE_GPU, GXM_EXACT11, 1.0f, 256},
 };
 #define GPU_FAST 2
 
@@ -37,6 +37,7 @@ const char *engine_root(void) { return root; }
 const char *engine_folder(void) { return folder; }
 int engine_context(void) { return model.c.seq_len; }
 const char *engine_name(int engine) { return ENGINES[engine].name; }
+const char *engine_short_name(int engine) { return ENGINES[engine].short_name; }
 const char *engine_model_note(void) { return model_note; }
 const char *engine_gpu_note(void) { return gpu_note; }
 const char *engine_gpu_stats(void) { return gpu_stats; }
@@ -144,7 +145,8 @@ const char *engine_selftest(void) {
 
 static unsigned long clock_ms(void) { return (unsigned long)ticks_to_millisecs(gettime()); }
 
-void engine_tell(int engine, const char *prompt, float temperature, EnginePieceFn on_piece, void *user, EngineRun *run) {
+void engine_tell(int engine, const char *prompt, float temperature, int steps, EnginePieceFn on_piece, void *user,
+                 EngineRun *run) {
     memset(run, 0, sizeof(*run));
     run->tokens = -1;
     gpu_stats[0] = '\0';
@@ -155,7 +157,8 @@ void engine_tell(int engine, const char *prompt, float temperature, EnginePieceF
 
     LlmSampler sampler;
     if (llm_init_sampler(&sampler, model.c.vocab_size, temperature, 0.9f, (unsigned long long)gettime())) return;
-    run->tokens = llm_generate(&model, &tokenizer, &sampler, prompt, model.c.seq_len, on_piece, user, clock_ms, &run->gen_ms);
+    // llm_generate takes 0 steps as the whole context
+    run->tokens = llm_generate(&model, &tokenizer, &sampler, prompt, steps, on_piece, user, clock_ms, &run->gen_ms);
     llm_free_sampler(&sampler);
     if (run->tokens > 1 && run->gen_ms > 0) run->tok_s = (run->tokens - 1) * 1000.0 / run->gen_ms;
 
