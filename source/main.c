@@ -19,6 +19,7 @@
 // exists, it tells one story at boot without waiting for the Wii Remote (see
 // read_autoplay).
 
+#include <ctype.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -259,10 +260,32 @@ static void wait_for_home(void) {
     exit(0);
 }
 
+// "model NAME" in bench.txt: the bench runs on a second model, the one in <root>/llama/NAME/, and leaves
+// /llama/model.bin alone. NAME is up to 24 letters, digits, '-' and '_'. g_model_folder is "NAME/" then.
+static char g_model_folder[26];
+
+static void read_model_folder(const char *root) {
+    char path[64], line[64];
+    g_model_folder[0] = '\0';
+    snprintf(path, sizeof(path), "%s/llama/bench.txt", root);
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, "model ", 6) != 0) continue;
+        int n = 0;
+        for (const char *c = line + 6; n < 24 && (isalnum((unsigned char)*c) || *c == '-' || *c == '_'); c++)
+            g_model_folder[n++] = *c;
+        if (n) g_model_folder[n++] = '/';
+        g_model_folder[n] = '\0';
+    }
+    fclose(f);
+}
+
 static int try_load(LlmModel *m, LlmTokenizer *t, const char *root) {
     char model_path[64], tok_path[64];
-    snprintf(model_path, sizeof(model_path), "%s/llama/model.bin", root);
-    snprintf(tok_path, sizeof(tok_path), "%s/llama/tokenizer.bin", root);
+    read_model_folder(root);
+    snprintf(model_path, sizeof(model_path), "%s/llama/%smodel.bin", root, g_model_folder);
+    snprintf(tok_path, sizeof(tok_path), "%s/llama/%stokenizer.bin", root, g_model_folder);
     FILE *probe = fopen(model_path, "rb");
     if (!probe) return 1; // not on this device
     fclose(probe);
@@ -415,6 +438,7 @@ static void run_bench(LlmModel *m, LlmTokenizer *t, const char *root) {
 
     clear_screen();
     report("iiama2.c bench\n");
+    if (g_model_folder[0]) report("model folder: llama/%s\n", g_model_folder);
     report("model: %.1fM params, dim %d, hidden %d, %d layers, vocab %d, %s group %d\n", param_count(m) / 1e6,
            m->c.dim, m->c.hidden_dim, m->c.n_layers, m->c.vocab_size, m->dtype == LLM_DTYPE_Q8 ? "int8" : "fp32", m->gs);
     report("%s\n", g_gpu_note);
