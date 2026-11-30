@@ -382,17 +382,27 @@ static void print_profile(unsigned long gen_ms) {
     report("%s\n", line);
 }
 
+// Whether the bench runs a GPU engine that draws in out_mode. Bit e of `skip` leaves ENGINES[e] out.
+static int out_mode_benched(int out_mode, int skip) {
+    for (int e = 0; e < N_ENGINES; e++)
+        if (ENGINES[e].mode == LLM_MODE_GPU && ENGINES[e].out_mode == out_mode && !(skip >> e & 1)) return 1;
+    return 0;
+}
+
 static void run_bench(LlmModel *m, LlmTokenizer *t, const char *root) {
     char path[64];
     int steps = 64, poweroff = 0;
+    int skip = 0; // "skip N": leave engine N (an index into ENGINES) out. A mode left with no engine skips its selftest too.
     float temp = 0.0f; // "temp X": after the greedy runs, every engine again sampling at X (top-p 0.9, seed 1)
     snprintf(path, sizeof(path), "%s/llama/bench.txt", root);
     FILE *f = fopen(path, "r");
     if (f) {
         char line[64];
         while (fgets(line, sizeof(line), f)) {
+            int n;
             if (strncmp(line, "poweroff", 8) == 0) poweroff = 1;
             if (strncmp(line, "steps ", 6) == 0) steps = atoi(line + 6);
+            if (sscanf(line, "skip %d", &n) == 1 && n >= 0 && n < N_ENGINES) skip |= 1 << n;
             if (sscanf(line, "temp %f", &temp) == 1 && (temp < 0.0f || temp > 1.5f)) temp = 0.0f;
         }
         fclose(f);
@@ -417,6 +427,7 @@ static void run_bench(LlmModel *m, LlmTokenizer *t, const char *root) {
         void *w1 = L->gpu_w13 ? L->gpu_w13 : L->w1.gpu; // stacked, w1's rows come first
         report("selftest blend: cls %08lx\n", (unsigned long)gxm_partials_hash(m->cls.gpu, x, m->c.vocab_size));
         for (int i = 0; i < 2 && g_gpu_layers; i++) {
+            if (!out_mode_benched(checks[i].mode, skip)) continue;
             gxm_set_mode(checks[i].mode, checks[i].headroom);
             report("selftest %s headroom %.2f: w1 %08lx w2 %08lx\n", checks[i].name, checks[i].headroom,
                    (unsigned long)gxm_partials_hash(w1, x, m->c.hidden_dim),
@@ -433,7 +444,7 @@ static void run_bench(LlmModel *m, LlmTokenizer *t, const char *root) {
     for (int run = 0; run < N_ENGINES * (temp > 0.0f ? 2 : 1); run++) {
         int e = run % N_ENGINES;
         float tp = run < N_ENGINES ? 0.0f : temp;
-        if (!engine_ok(e)) continue;
+        if (!engine_ok(e) || (skip >> e & 1)) continue;
         apply_engine(m, e);
         gxm_reset_stats();
         memset(&g_prof, 0, sizeof(g_prof));
