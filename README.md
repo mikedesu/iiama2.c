@@ -95,6 +95,8 @@ All four engines tell their stories there. Picked by hand in the menu, at a temp
 
 Every run writes `SD:/llama/ui_log.txt`: the model, free memory, and each story with its speed and what the redraws cost. `autoplay.txt` works as in the console app and knows more lines: `screenshot` saves `ui_loading.bmp`, `ui_menu.bmp` and `ui_story.bmp` on the way, and `poweroff` turns the console off after the story, which ends a headless Dolphin run. For tests there are `selftest` (logs the bench's selftest sums), `midshot N` (saves `ui_telling.bmp` at token N), `stop N` (stops the story there, as B would) and `shots N` (presses the screenshot button N times on the finished story).
 
+**A portrait.** Put pictures `portrait-0.png`, `portrait-1.png` and `portrait-2.png` into `SD:/llama/ui/`, next to a font, and the screens after the loading get two framed panels under a line with the app's name: the menu or the story on the left, the picture on the right, with a box under it for what the app is doing and how fast. Under the panels a story has a bar for how full the model's context is. Picture 0 shows in the menu, 1 while a story is told, 2 once it is done. A picture is a PNG whose sides are powers of two, 256x256 for one, and its top left 200x250 pixels are what the app draws. Without the pictures the screens stay as they are. Reading PNGs makes the app 50 KB bigger, and an app's code sits in MEM1.
+
 **A second model.** A file `SD:/llama/model.txt` whose first line names a folder under `/llama/` makes this app load that folder's `model.bin` and `tokenizer.bin`, and leaves the card's own model where it is. Without the file nothing changes. The console app's bench does the same for a line `model NAME` in `bench.txt`.
 
 ## The GPU
@@ -338,7 +340,7 @@ Note that the default build sums each matmul row with 4 accumulators for speed, 
 | `source/dsp_probe.c`, `dsp_probe.ds` | The audio DSP probe and its microcode (built with `gcdsptool`). |
 | `source/main.c` | The Wii app: SD loading with a progress bar, prompt menu, engine switch, word-wrapped output, tok/s, bench mode, autoplay, screenshots. |
 | `Makefile` | devkitPPC build (stock devkitPro Wii template + libfat). |
-| `ui/` | The raylib screen, a second app: the screens (`main.c`), the handover between raylib and the GPU engine (`handover.c`), the text in the built-in font or one from the card (`text.c`), the story's word wrap (`story.c`) with a host test (`tests/`). |
+| `ui/` | The raylib screen, a second app: the screens (`main.c`), the handover between raylib and the GPU engine (`handover.c`), the text in the built-in font or one from the card (`text.c`), the pictures for a portrait panel (`portrait.c`), the story's word wrap (`story.c`) with a host test (`tests/`). |
 | `host/` | Desktop build of the same engine, for testing exported files on your PC or under `qemu-ppc`. |
 | `hbc/meta.xml` | Homebrew Channel listing. |
 | `tools/export_wii.py` | Converts a llama2.c checkpoint + tokenizer to big-endian files, optionally int8. Needs only numpy. |

@@ -34,6 +34,7 @@
 
 #include "engine.h"
 #include "handover.h"
+#include "portrait.h"
 #include "story.h"
 #include "text.h"
 #include "wii.h"
@@ -60,9 +61,11 @@ typedef struct {
     int story_y, row_h, rows;                // story: its text
     int hint_y, hint_step;                   // the two lines at the bottom
     int gap[2];                              // between two items on one line, in small and in body text
+    int story_x, story_w;                    // story: its text's left edge, and how wide a line may be
 } Layout;
 
-static const Layout BUILTIN_FONT = {74, 96, 14, 130, 146, 60, 14, 340, 64, 92, 102, 24, 12, 408, 14, {32, 40}};
+static const Layout BUILTIN_FONT = {74, 96, 14, 130, 146, 60,     14,     340, 64,
+                                    92, 102, 24, 12, 408, 14, {32, 40}, MARGIN, STORY_W};
 static Layout card_font; // card_font_layout() fills it once the font is loaded
 static const Layout *at = &BUILTIN_FONT;
 
@@ -98,6 +101,46 @@ static void card_font_layout(Layout *l) {
     // three letters wide, in a monospaced font whose letters are half as wide as its lines are tall
     l->gap[TEXT_SMALL] = 3 * small / 2;
     l->gap[TEXT_BODY] = 3 * body / 2;
+    l->story_x = MARGIN;
+    l->story_w = STORY_W;
+}
+
+// With pictures for a portrait on the card (portrait.h), the screens after the loading are laid out in two
+// framed panels under a line with the app's name: the menu or the story on the left, the portrait on the
+// right with a box of two lines under it. Under the panels a story has a bar that shows how full the
+// model's context is. The panels are made for a font from the card: its small letters leave the room.
+#define PANEL_TOP 72
+#define PANEL_BOTTOM 374
+#define PANEL_PAD 8                                     // between a panel's frame and what is in it
+#define PORTRAIT_X (SCREEN_W - MARGIN - PORTRAIT_W - 2) // the picture's left edge. Its frame is 2 pixels wider all round
+#define LEFT_PANEL_W (PORTRAIT_X - 2 - 8 - MARGIN)      // 8 pixels between the two panels
+
+static int panels; // the screens are laid out that way
+static Layout panel_font;
+
+static void panel_layout(Layout *l) {
+    int small = text_height(TEXT_SMALL), body = text_height(TEXT_BODY);
+    *l = card_font; // the hints and the gaps stay as they are
+
+    // menu: a line each about the model, the memory and the GPU, a rule, the three choices, "A: tell a story"
+    l->info_y = PANEL_TOP + PANEL_PAD;
+    l->info_step = small + 2;
+    l->menu_rule_y = l->info_y + 3 * l->info_step + 4;
+    l->option_y = l->menu_rule_y + 12;
+    l->option_value = small + 2;
+    l->option_step = l->option_value + body + 14;
+    int spare = PANEL_BOTTOM - PANEL_PAD - (l->option_y + 3 * l->option_step + 10 + body);
+    if (spare > 0) l->option_step += spare / 3;
+    l->go_y = l->option_y + 3 * l->option_step + 10;
+
+    // story: the engine's name, a rule, the text
+    l->story_rule_y = PANEL_TOP + 6 + body + 4;
+    l->story_y = l->story_rule_y + 5;
+    l->story_x = MARGIN + PANEL_PAD;
+    l->story_w = LEFT_PANEL_W - 2 * PANEL_PAD - 10; // the scroll bar has the 10 pixels on the right
+    l->row_h = body;
+    l->rows = (PANEL_BOTTOM - 6 - l->story_y) / body;
+    if (l->rows < 1) l->rows = 1;
 }
 
 static const char *const PROMPTS[] = {
@@ -254,6 +297,55 @@ static void draw_title(void) {
 static int measure(const char *text) { return text_width(TEXT_BODY, text); }
 
 // ----------------------------------------------------------------------------
+// the parts of the screens with panels
+
+static void draw_box(int x, int y, int w, int h) {
+    DrawRectangle(x, y, w, 1, DARKGRAY);
+    DrawRectangle(x, y + h - 1, w, 1, DARKGRAY);
+    DrawRectangle(x, y + 1, 1, h - 2, DARKGRAY);
+    DrawRectangle(x + w - 1, y + 1, 1, h - 2, DARKGRAY);
+}
+
+// The line on top: the app's name, what it is, and on the right what it is doing.
+static void draw_panel_title(const char *doing, Color color) {
+    text_draw(TEXT_TITLE, "iiama2.c", MARGIN, MARGIN, GREEN);
+    text_draw(TEXT_SMALL, "a tiny language model on a 2006 game console", MARGIN + text_width(TEXT_TITLE, "iiama2.c") + 14,
+              MARGIN + text_height(TEXT_TITLE) - text_height(TEXT_SMALL) - 1, GRAY);
+    text_draw(TEXT_BODY, doing, SCREEN_W - MARGIN - text_width(TEXT_BODY, doing),
+              MARGIN + text_height(TEXT_TITLE) - text_height(TEXT_BODY), color);
+    DrawRectangle(MARGIN, PANEL_TOP - 8, SCREEN_W - 2 * MARGIN, 1, DARKGRAY);
+}
+
+// The right panel: a picture, and a box under it with a word and a line.
+static void draw_portrait_panel(int picture, const char *word, Color color, const char *line) {
+    int x = PORTRAIT_X - 2, w = PORTRAIT_W + 4, box_y = PANEL_TOP + PORTRAIT_H + 4 + 4;
+    draw_box(x, PANEL_TOP, w, PORTRAIT_H + 4);
+    portrait_draw(picture, PORTRAIT_X, PANEL_TOP + 2);
+    draw_box(x, box_y, w, PANEL_BOTTOM - box_y);
+    text_draw(TEXT_SMALL, word, x + PANEL_PAD, box_y + 7, color);
+    text_draw(TEXT_BODY, line, x + PANEL_PAD, box_y + 7 + text_height(TEXT_SMALL) + 3, RAYWHITE);
+}
+
+// Under the panels: how much of the model's context the story has used, and the temperature it is told at.
+static void draw_context_bar(int tokens) {
+    int y = PANEL_BOTTOM + 10, context = engine_context(), x = MARGIN + 100, w = 300;
+    if (tokens > context) tokens = context;
+    text_draw(TEXT_SMALL, TextFormat("TOKENS %d/%d", tokens, context), MARGIN, y, GRAY);
+    draw_box(x, y + 1, w, 10);
+    DrawRectangle(x + 2, y + 3, (w - 4) * tokens / context, 6, GREEN);
+    text_draw(TEXT_SMALL, TextFormat("%d%%", 100 * tokens / context), x + w + 10, y, GRAY);
+    const char *told_at = TextFormat("TEMPERATURE %.1f", temperature / 10.0);
+    text_draw(TEXT_SMALL, told_at, SCREEN_W - MARGIN - text_width(TEXT_SMALL, told_at), y, GRAY);
+}
+
+// The model's size, which is how engine_model_note() begins: "15.2M params".
+static const char *model_size(void) {
+    static char size[32];
+    snprintf(size, sizeof(size), "%.*s", (int)strcspn(engine_model_note(), ","), engine_model_note());
+    return size;
+}
+
+// ----------------------------------------------------------------------------
 // screens before the menu
 
 static Story story; // also wraps the message on the screen below
@@ -310,30 +402,46 @@ static void on_load_progress(int percent) {
 // ----------------------------------------------------------------------------
 // the menu
 
-static void draw_option(int row, const char *label, const char *buttons, const char *value) {
+// One of the menu's choices, between the left and the right edge of where the menu is.
+static void draw_option(int row, int left, int right, const char *label, const char *buttons, const char *value) {
     int y = at->option_y + row * at->option_step;
-    text_draw(TEXT_SMALL, label, MARGIN, y, GRAY);
-    text_draw(TEXT_SMALL, buttons, SCREEN_W - MARGIN - text_width(TEXT_SMALL, buttons), y, GRAY);
-    text_draw(TEXT_BODY, value, MARGIN, y + at->option_value, RAYWHITE);
+    text_draw(TEXT_SMALL, label, left, y, GRAY);
+    text_draw(TEXT_SMALL, buttons, right - text_width(TEXT_SMALL, buttons), y, GRAY);
+    text_draw(TEXT_BODY, value, left, y + at->option_value, RAYWHITE);
 }
 
 static void draw_menu(void) {
     unsigned mem1, mem2;
+    int left = MARGIN, right = SCREEN_W - MARGIN;
     wii_free_memory(&mem1, &mem2);
     begin_frame();
-    draw_title();
-    text_draw(TEXT_SMALL, engine_model_note(), MARGIN, at->info_y, LIGHTGRAY);
-    text_draw(TEXT_SMALL, TextFormat("free: MEM1 %u KB, MEM2 %u KB  |  %s", mem1, mem2, engine_gpu_note()), MARGIN,
-              at->info_y + at->info_step, LIGHTGRAY);
-    DrawLine(MARGIN, at->menu_rule_y, SCREEN_W - MARGIN, at->menu_rule_y, DARKGRAY);
+    if (panels) {
+        left = at->story_x;
+        right = MARGIN + LEFT_PANEL_W - PANEL_PAD;
+        draw_panel_title("", GRAY);
+        draw_box(MARGIN, PANEL_TOP, LEFT_PANEL_W, PANEL_BOTTOM - PANEL_TOP);
+        // the memory and the GPU get a line each here: the panel is too narrow for both in one
+        text_draw(TEXT_SMALL, engine_model_note(), left, at->info_y, LIGHTGRAY);
+        text_draw(TEXT_SMALL, TextFormat("free: MEM1 %u KB, MEM2 %u KB", mem1, mem2), left, at->info_y + at->info_step,
+                  LIGHTGRAY);
+        text_draw(TEXT_SMALL, engine_gpu_note(), left, at->info_y + 2 * at->info_step, LIGHTGRAY);
+        DrawRectangle(left, at->menu_rule_y, right - left, 1, DARKGRAY);
+        draw_portrait_panel(0, "READY", GREEN, model_size());
+    } else {
+        draw_title();
+        text_draw(TEXT_SMALL, engine_model_note(), MARGIN, at->info_y, LIGHTGRAY);
+        text_draw(TEXT_SMALL, TextFormat("free: MEM1 %u KB, MEM2 %u KB  |  %s", mem1, mem2, engine_gpu_note()), MARGIN,
+                  at->info_y + at->info_step, LIGHTGRAY);
+        DrawLine(MARGIN, at->menu_rule_y, SCREEN_W - MARGIN, at->menu_rule_y, DARKGRAY);
+    }
 
-    draw_option(0, "PROMPT", "LEFT / RIGHT",
+    draw_option(0, left, right, "PROMPT", "LEFT / RIGHT",
                 TextFormat("<  %s  >", PROMPTS[prompt_index][0] ? PROMPTS[prompt_index] : "(surprise me)"));
-    draw_option(1, "TEMPERATURE", "UP / DOWN",
+    draw_option(1, left, right, "TEMPERATURE", "UP / DOWN",
                 TextFormat("%.1f%s", temperature / 10.0, temperature ? "" : "   greedy: the same story every time"));
-    draw_option(2, "ENGINE", "+ / -   or   R / L", TextFormat("<  %s  >", engine_name(engine)));
+    draw_option(2, left, right, "ENGINE", "+ / -   or   R / L", TextFormat("<  %s  >", engine_name(engine)));
 
-    text_draw(TEXT_BODY, "A: tell a story", MARGIN, at->go_y, YELLOW);
+    text_draw(TEXT_BODY, "A: tell a story", left, at->go_y, YELLOW);
     draw_hints("", "2 / Z: screenshot\t" EXIT_HINT);
     end_frame();
 }
@@ -362,26 +470,41 @@ static int top; // the first line of the story on screen
 
 static void draw_story(int state, int tokens, double tok_s) {
     static const char *const STATES[] = {"telling", "done", "stopped"};
-    int lines = story_wrap(&story, STORY_W, measure), rows = at->rows;
+    int lines = story_wrap(&story, at->story_w, measure), rows = at->rows;
     int last_top = lines > rows ? lines - rows : 0;
     if (state == TELLING || top > last_top) top = last_top; // a story being told shows its end
     if (top < 0) top = 0;
 
     begin_frame();
-    text_draw(TEXT_BODY, engine_name(engine), MARGIN, MARGIN, GREEN);
-    text_draw(TEXT_BODY, STATES[state], SCREEN_W - MARGIN - text_width(TEXT_BODY, STATES[state]), MARGIN,
-              state == TELLING ? YELLOW : GRAY);
-    draw_items(TEXT_BODY, TextFormat("%d tokens\t%.1f tok/s\ttemperature %.1f", tokens, tok_s, temperature / 10.0), MARGIN,
-               at->status_y, YELLOW);
-    DrawLine(MARGIN, at->story_rule_y, SCREEN_W - MARGIN, at->story_rule_y, DARKGRAY);
+    Color state_color = state == TELLING ? YELLOW : GRAY;
+    int right = SCREEN_W - MARGIN; // where the scroll bar ends
+    if (panels) {
+        // which picture goes with a story being told, a finished one, and one that was stopped
+        static const int PICTURES[] = {1, 2, 0};
+        static const char *const WORDS[] = {"TELLING", "DONE", "STOPPED"};
+        right = MARGIN + LEFT_PANEL_W - PANEL_PAD;
+        draw_panel_title(STATES[state], state_color);
+        draw_box(MARGIN, PANEL_TOP, LEFT_PANEL_W, PANEL_BOTTOM - PANEL_TOP);
+        text_draw(TEXT_BODY, engine_name(engine), at->story_x, PANEL_TOP + 6, GREEN);
+        DrawRectangle(at->story_x, at->story_rule_y, right - at->story_x, 1, DARKGRAY);
+        draw_portrait_panel(PICTURES[state], WORDS[state], state == TELLING ? YELLOW : state == DONE ? GREEN : GRAY,
+                            TextFormat("%.1f tok/s", tok_s));
+        draw_context_bar(tokens);
+    } else {
+        text_draw(TEXT_BODY, engine_name(engine), MARGIN, MARGIN, GREEN);
+        text_draw(TEXT_BODY, STATES[state], SCREEN_W - MARGIN - text_width(TEXT_BODY, STATES[state]), MARGIN, state_color);
+        draw_items(TEXT_BODY, TextFormat("%d tokens\t%.1f tok/s\ttemperature %.1f", tokens, tok_s, temperature / 10.0),
+                   MARGIN, at->status_y, YELLOW);
+        DrawLine(MARGIN, at->story_rule_y, SCREEN_W - MARGIN, at->story_rule_y, DARKGRAY);
+    }
 
     for (int row = 0; row < rows && top + row < lines; row++) {
         char line[256];
         story_line(&story, top + row, line, sizeof(line));
-        text_draw(TEXT_BODY, line, MARGIN, at->story_y + row * at->row_h, RAYWHITE);
+        text_draw(TEXT_BODY, line, at->story_x, at->story_y + row * at->row_h, RAYWHITE);
     }
     if (lines > rows) { // a scroll bar: how much of the story is on screen, and which part
-        int track = rows * at->row_h - 4, x = SCREEN_W - MARGIN - 4;
+        int track = rows * at->row_h - 4, x = right - 4;
         DrawRectangle(x, at->story_y, 4, track, DARKGRAY);
         DrawRectangle(x, at->story_y + track * top / lines, 4, track * rows / lines, LIGHTGRAY);
     }
@@ -524,6 +647,22 @@ static void load_font(void) {
     log_memory("with the font loaded");
 }
 
+// The portrait's pictures are optional too, and come after the font for the same reason. With them the
+// screens get their panels.
+static void load_portraits(void) {
+    if (at != &card_font) return; // the panels are made for the card's font
+    unsigned long long start = wii_clock_us();
+    int count = portrait_load(card_path("ui"));
+    say("portrait: %s", portrait_note());
+    if (!count) return;
+    panel_layout(&panel_font);
+    at = &panel_font;
+    panels = 1;
+    say("portrait: loaded in %llu ms. The story has %d rows, %d pixels wide", (wii_clock_us() - start) / 1000, at->rows,
+        at->story_w);
+    log_memory("with the portrait loaded");
+}
+
 // autoplay.txt: optional lines "engine N" and "prompt N" (0-based, in menu order) and "temp X", as in the
 // console app. "screenshot" saves pictures on the way: ui_loading.bmp, ui_menu.bmp, and ui_story.bmp once
 // the story has ended. "poweroff" then turns the console off, which ends a run in the Dolphin emulator.
@@ -584,6 +723,7 @@ int main(int argc, char **argv) {
     log_memory("with the weights uploaded");
     if (autoplay.selftest) say("%s", engine_selftest());
     load_font();
+    load_portraits();
     if (engine < 0 || !engine_available(engine)) engine = engine_fastest();
 
     for (;;) {

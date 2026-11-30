@@ -38,7 +38,8 @@ LDFLAGS := $(MACHDEP) -Wl,-Map,$(BUILD)/$(TARGET).map \
            -Wl,--wrap=KEYBOARD_Init -Wl,--wrap=KEYBOARD_GetEvent
 LIBS    := $(shell $(PKG_CONFIG) --libs sdl2)
 
-APP_OBJS    := $(BUILD)/main.o $(BUILD)/engine.o $(BUILD)/handover.o $(BUILD)/story.o $(BUILD)/text.o $(BUILD)/wii.o
+APP_OBJS    := $(BUILD)/main.o $(BUILD)/engine.o $(BUILD)/handover.o $(BUILD)/portrait.o $(BUILD)/story.o \
+               $(BUILD)/text.o $(BUILD)/wii.o
 ENGINE_OBJS := $(BUILD)/llm.o $(BUILD)/gx_matmul.o
 RAYLIB_OBJS := $(BUILD)/rcore.o $(BUILD)/rshapes.o $(BUILD)/rtextures.o $(BUILD)/rtext.o
 
