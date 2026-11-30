@@ -9,9 +9,9 @@ static const int BUILTIN_HEIGHTS[TEXT_KINDS] = {10, 20, 30};
 // For a font from a file: how tall a line is, from the top of its tallest letter to the bottom of its lowest.
 // The letters themselves come out smaller than in the built-in font at the same number, hence the bigger
 // numbers. They are even on purpose: a monospaced font whose letters are half as wide as its lines are tall
-// then moves on by a whole number of pixels per letter (9, 12 and 18), and every letter lands on the pixel
+// then moves on by a whole number of pixels per letter (8, 10 and 15), and every letter lands on the pixel
 // grid.
-static const int FILE_HEIGHTS[TEXT_KINDS] = {18, 24, 36};
+static const int FILE_HEIGHTS[TEXT_KINDS] = {16, 20, 30};
 
 // What the body text can show: ASCII, the accented letters of Latin-1, and the dashes, quotes, bullet and
 // dots of typeset text. Anything else in a story comes out as a question mark. The other two sizes only ever

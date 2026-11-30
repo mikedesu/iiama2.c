@@ -49,8 +49,8 @@
 
 static const Color BACKGROUND = {0, 0, 0, 255}; // solid black, and no effects on it: this screen is for reading
 
-// Where things sit, from the top of the screen down. The first set is for raylib's built-in font, the second
-// for a font from the card, whose lines are taller (text.c has the sizes of both).
+// Where things sit, from the top of the screen down. BUILTIN_FONT is for raylib's built-in font. For a font
+// from the card the numbers are worked out from its line heights, in card_font_layout().
 typedef struct {
     int subtitle_y;                          // the line under the app's name
     int info_y, info_step, menu_rule_y;      // menu: two lines about the model and the memory, and the rule under them
@@ -63,8 +63,42 @@ typedef struct {
 } Layout;
 
 static const Layout BUILTIN_FONT = {74, 96, 14, 130, 146, 60, 14, 340, 64, 92, 102, 24, 12, 408, 14, {32, 40}};
-static const Layout CARD_FONT = {80, 106, 20, 152, 164, 58, 20, 348, 66, 95, 102, 24, 12, 402, 19, {27, 36}};
+static Layout card_font; // card_font_layout() fills it once the font is loaded
 static const Layout *at = &BUILTIN_FONT;
+
+// A font from the card: everything follows from how tall its three kinds of line are (text.c has the
+// numbers), so another size there needs no new numbers here. The story gets as many rows as fit above the
+// hints, and the menu's choices spread out over the room that smaller letters leave.
+static void card_font_layout(Layout *l) {
+    int small = text_height(TEXT_SMALL), body = text_height(TEXT_BODY), title = text_height(TEXT_TITLE);
+
+    l->subtitle_y = MARGIN + title + 4;
+    l->info_y = l->subtitle_y + small + 8;
+    l->info_step = small + 2;
+    l->menu_rule_y = l->info_y + 2 * l->info_step + 6;
+    l->hint_step = small + 1;
+    l->hint_y = SCREEN_H - MARGIN - 1 - small - l->hint_step;
+
+    // menu: three choices, each a label with its value under it, then "A: tell a story" and 30 pixels of nothing
+    l->option_y = l->menu_rule_y + 12;
+    l->option_value = small + 2;
+    l->option_step = l->option_value + body + 14;
+    int spare = l->hint_y - 30 - (l->option_y + 3 * l->option_step + 10 + body);
+    if (spare > 0) l->option_step += spare / 3;
+    l->go_y = l->option_y + 3 * l->option_step + 10;
+
+    // story: two lines on top, a rule, the text
+    l->status_y = MARGIN + body + 2;
+    l->story_rule_y = l->status_y + body + 5;
+    l->story_y = l->story_rule_y + 7;
+    l->row_h = body;
+    l->rows = (l->hint_y - 12 - l->story_y) / body;
+    if (l->rows < 1) l->rows = 1;
+
+    // three letters wide, in a monospaced font whose letters are half as wide as its lines are tall
+    l->gap[TEXT_SMALL] = 3 * small / 2;
+    l->gap[TEXT_BODY] = 3 * body / 2;
+}
 
 static const char *const PROMPTS[] = {
     "Once upon a time",
@@ -483,7 +517,9 @@ static void load_font(void) {
     int failed = text_load(path);
     say("font: %s", text_note());
     if (failed) return;
-    at = &CARD_FONT;
+    card_font_layout(&card_font);
+    at = &card_font;
+    say("font: the story has %d rows of %d pixels", at->rows, at->row_h);
     say("font: loaded in %llu ms", (wii_clock_us() - start) / 1000);
     log_memory("with the font loaded");
 }
