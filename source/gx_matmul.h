@@ -23,12 +23,13 @@ void gxm_set_mode(int out_mode, float headroom);
 
 // For an app that draws with GX itself, a UI through SDL and OpenGX say. gxm_share_gx, before gxm_init:
 // the app has called GX_Init, so gxm_init leaves that alone and the matmuls go through the app's FIFO.
-// gxm_forget_state, whenever the app has drawn: the next matmul sets all its GPU state again. The app in
-// turn has to put back what it needs once a matmul ran: its own draw state, and clip mode, alpha update,
-// dither, the copy filter and the copy clear color, which nothing here restores. The matmuls draw over
-// the framebuffer, so the app redraws the whole screen.
+// gxm_forget_state, whenever the app is about to draw: the next matmul sets all its GPU state again. It
+// returns nonzero if gxm_init or a matmul has set the GPU up since the last call. The app then has to put
+// back what it needs: its own draw state, and clip mode, alpha update, dither, the copy filter and the
+// copy clear color, which nothing here restores. The matmuls draw over the framebuffer, so the app
+// redraws the whole screen. ui/handover.c does all of this for raylib.
 void gxm_share_gx(void);
-void gxm_forget_state(void);
+int gxm_forget_state(void);
 
 // Uploads one layer matrix on its own (must be int8 with a group size that's a multiple of 16). Returns a
 // handle for LlmMatrix.gpu, or NULL if it's unsupported or memory ran out (llm_error() says which).

@@ -170,7 +170,11 @@ static void set_state(void) {
 
 void gxm_share_gx(void) { g_shared = 1; }
 
-void gxm_forget_state(void) { g_state_set = 0; }
+int gxm_forget_state(void) {
+    int was_set = g_state_set;
+    g_state_set = 0;
+    return was_set;
+}
 
 int gxm_init(void) {
     if (g_ready) return 0;
