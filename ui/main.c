@@ -11,7 +11,7 @@
 //   A             tell a story
 //   B             stop the current story
 //   1             back to the menu after a story
-//   2             save a screenshot to SD:/llama/screenshot.bmp
+//   2             save a screenshot to SD:/llama/screenshot_001.bmp, then _002 and so on
 //   HOME          back to the Homebrew Channel
 //
 // A GameCube pad in any port works too: D-pad, A and B as above, R / L for + / -, Y for 1, Z for 2,
@@ -69,7 +69,7 @@ static int temperature = 8; // in tenths, 0 to 15
 
 // autoplay.txt, see read_autoplay.
 static struct {
-    int on, screenshot, poweroff, selftest, midshot, stop;
+    int on, screenshot, poweroff, selftest, midshot, stop, shots;
 } autoplay;
 
 // ----------------------------------------------------------------------------
@@ -114,7 +114,8 @@ static void log_memory(const char *when) {
 
 static unsigned held, pressed;    // buttons down at the latest read, and those that were up at the read before
 static unsigned long start_since; // when START went down, 0 while it is up
-static int quit;                  // HOME, START held, or the console's reset button: leave at the next chance
+static const char *quit;          // what asked to leave, for the log. Once it is set, leave at the next chance
+static const char BY_AUTOPLAY[] = "the poweroff line in autoplay.txt";
 
 static void read_buttons(void) {
     unsigned now = wii_buttons();
@@ -123,7 +124,10 @@ static void read_buttons(void) {
     held = now;
     if (!(held & BTN_START)) start_since = 0;
     else if (!start_since) start_since = ms ? ms : 1;
-    if ((pressed & BTN_HOME) || (start_since && ms - start_since >= START_HOLD_MS) || WindowShouldClose()) quit = 1;
+    if (quit) return;
+    if (pressed & BTN_HOME) quit = "HOME";
+    else if (start_since && ms - start_since >= START_HOLD_MS) quit = "START, held";
+    else if (WindowShouldClose()) quit = "the console's reset button";
 }
 
 // Every frame goes through these two. gpu_ui_turn() takes the graphics chip back from the engine.
@@ -139,7 +143,7 @@ static void end_frame(void) {
 }
 
 static void leave(void) {
-    say("leaving after %.1f s", GetTime());
+    say("leaving after %.1f s: %s", GetTime(), quit ? quit : BY_AUTOPLAY);
     gpu_ui_turn();
     CloseWindow();
     if (log_file) fclose(log_file);
@@ -159,8 +163,19 @@ static int save_screen(const char *name) {
 static char note[96]; // a line shown above the hints for a moment
 static unsigned long note_until;
 
+// The button's pictures are numbered, screenshot_001.bmp and up. A number whose file is on the card already is
+// skipped, so a picture never replaces an older one.
 static void screenshot_button(void) {
-    snprintf(note, sizeof(note), save_screen("screenshot.bmp") ? "could not save %s" : "saved %s", card_path("screenshot.bmp"));
+    static int number;
+    char name[32];
+    int taken;
+    do {
+        snprintf(name, sizeof(name), "screenshot_%03d.bmp", ++number);
+        FILE *f = number < 999 ? fopen(card_path(name), "rb") : NULL;
+        taken = f != NULL;
+        if (f) fclose(f);
+    } while (taken);
+    snprintf(note, sizeof(note), save_screen(name) ? "could not save %s" : "saved %s", card_path(name));
     note_until = wii_clock_ms() + NOTE_MS;
 }
 
@@ -356,7 +371,7 @@ static int on_piece(const char *piece, void *user) {
     }
     if (redraw) telling.drawn_ms = wii_clock_ms();
     if ((pressed & BTN_B) || (autoplay.on && autoplay.stop && telling.pieces >= autoplay.stop)) telling.stopped = 1;
-    return telling.stopped || quit;
+    return telling.stopped || quit != NULL;
 }
 
 static int stories;
@@ -393,7 +408,8 @@ static int after_story(void) {
         if (frame == 0 && autoplay.on) {
             autoplay.on = 0;
             if (autoplay.screenshot) save_screen("ui_story.bmp");
-            if (autoplay.poweroff) quit = 1; // leave() turns the console off
+            for (; shots < autoplay.shots; shots++) screenshot_button();
+            if (autoplay.poweroff && !quit) quit = BY_AUTOPLAY; // leave() turns the console off
         }
         if (pressed & BTN_A) next = 1;
         else if (pressed & BTN_ONE) next = 0;
@@ -423,7 +439,8 @@ static int after_story(void) {
 // console app. "screenshot" saves pictures on the way: ui_loading.bmp, ui_menu.bmp, and ui_story.bmp once
 // the story has ended. "poweroff" then turns the console off, which ends a run in the Dolphin emulator.
 // For tests: "selftest" logs the sums of the bench's GPU selftest before the menu comes up, "midshot N"
-// also saves ui_telling.bmp once that story has N tokens, and "stop N" stops it there as B would.
+// also saves ui_telling.bmp once that story has N tokens, "stop N" stops it there as B would, and "shots N"
+// presses the screenshot button N times on the finished story.
 static void read_autoplay(void) {
     char line[64];
     FILE *f = fopen(card_path("autoplay.txt"), "r");
@@ -437,6 +454,7 @@ static void read_autoplay(void) {
         if (sscanf(line, "temp %f", &x) == 1 && x >= 0.0f && x <= 1.5f) temperature = (int)(x * 10.0f + 0.5f);
         if (sscanf(line, "midshot %d", &n) == 1 && n > 0) autoplay.midshot = n;
         if (sscanf(line, "stop %d", &n) == 1 && n > 0) autoplay.stop = n;
+        if (sscanf(line, "shots %d", &n) == 1 && n > 0) autoplay.shots = n;
         if (strncmp(line, "screenshot", 10) == 0) autoplay.screenshot = 1;
         if (strncmp(line, "poweroff", 8) == 0) autoplay.poweroff = 1;
         if (strncmp(line, "selftest", 8) == 0) autoplay.selftest = 1;

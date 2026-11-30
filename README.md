@@ -81,13 +81,13 @@ docker run --rm -v "$PWD":/src -w /src/ui devkitpro/devkitppc make   # produces 
 
 Copy `ui/iiama2-ui.dol` to `SD:/apps/iiama2-ui/boot.dol` along with `ui/meta.xml`. It reads the same `SD:/llama/model.bin` and `tokenizer.bin`.
 
-The controls are the console app's, with two differences: START on a GameCube pad has to be held for a second to exit, and UP / DOWN scroll a finished story. While a story is told, the screen is redrawn four times a second and the controllers are read after every token.
+The controls are the console app's, with three differences: START on a GameCube pad has to be held for a second to exit, UP / DOWN scroll a finished story, and screenshots are numbered (`screenshot_001.bmp` and up), so one never replaces another. While a story is told, the screen is redrawn four times a second and the controllers are read after every token.
 
 raylib runs on devkitPro's SDL2 and on OpenGX, which implements OpenGL 1.x over GX. raylib and the matmuls take turns on the graphics chip: `ui/handover.c` puts raylib's GPU state back before every frame, and tells the engine to set its own again before its next matmul. On a real Wii a redraw of the story costs the engine 2 to 4 ms, a handover about 0.05 ms and a read of the controllers 0.04 to 0.09 ms. The 256-token story in the picture ran at 55.6 tok/s with 17 redraws and 238 reads, and would have run at 56.5 without them.
 
 All four engines tell their stories there. Picked by hand in the menu, at a temperature of 0.7 or 0.8, stories of about 200 tokens ran at 51.5 tok/s on GPU fast, 26.7 on split, 23.0 on GPU exact and 14.2 on the CPU.
 
-Every run writes `SD:/llama/ui_log.txt`: the model, free memory, and each story with its speed and what the redraws cost. `autoplay.txt` works as in the console app and knows more lines: `screenshot` saves `ui_loading.bmp`, `ui_menu.bmp` and `ui_story.bmp` on the way, and `poweroff` turns the console off after the story, which ends a headless Dolphin run. For tests there are `selftest` (logs the bench's selftest sums), `midshot N` (saves `ui_telling.bmp` at token N) and `stop N` (stops the story there, as B would).
+Every run writes `SD:/llama/ui_log.txt`: the model, free memory, and each story with its speed and what the redraws cost. `autoplay.txt` works as in the console app and knows more lines: `screenshot` saves `ui_loading.bmp`, `ui_menu.bmp` and `ui_story.bmp` on the way, and `poweroff` turns the console off after the story, which ends a headless Dolphin run. For tests there are `selftest` (logs the bench's selftest sums), `midshot N` (saves `ui_telling.bmp` at token N), `stop N` (stops the story there, as B would) and `shots N` (presses the screenshot button N times on the finished story).
 
 ## The GPU
 
