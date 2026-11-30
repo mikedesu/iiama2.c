@@ -18,6 +18,7 @@
 // and START held for a second for HOME.
 //
 // Expects SD:/llama/model.bin and SD:/llama/tokenizer.bin, like the console app (USB storage works too).
+// If there is a font at SD:/llama/ui/font.ttf, the menu and the story are drawn in it (see text.h).
 // Every run writes SD:/llama/ui_log.txt: the model, free memory, and each story with its speed. If
 // SD:/llama/autoplay.txt exists, it tells one story at boot without waiting for a button (see
 // read_autoplay).
@@ -34,24 +35,36 @@
 #include "engine.h"
 #include "handover.h"
 #include "story.h"
+#include "text.h"
 #include "wii.h"
 
 #define SCREEN_W 640
 #define SCREEN_H 480
 #define MARGIN 40 // TVs crop the edges
-#define TEXT 20   // raylib's built-in font is 10 pixels tall and stays crisp at multiples of that
-#define SMALL 10
-#define STORY_Y 102
-#define STORY_ROWS 12
-#define ROW_H 24
 #define STORY_W (SCREEN_W - 2 * MARGIN - 12) // the scroll bar has the 12 pixels on the right
-#define HINT_Y 408
 #define REDRAW_MS 250      // between two redraws of a story being told. A redraw costs the engine 2 to 4 ms
 #define START_HOLD_MS 1000 // START has to stay down this long to exit: a tap that ends the app looks like a crash
 #define NOTE_MS 3000
 #define EXIT_HINT "HOME, or hold START: exit"
 
 static const Color BACKGROUND = {8, 8, 20, 255};
+
+// Where things sit, from the top of the screen down. The first set is for raylib's built-in font, the second
+// for a font from the card, whose lines are taller (text.c has the sizes of both).
+typedef struct {
+    int subtitle_y;                          // the line under the app's name
+    int info_y, info_step, menu_rule_y;      // menu: two lines about the model and the memory, and the rule under them
+    int option_y, option_step, option_value; // menu: the first choice, from one to the next, from a label to its value
+    int go_y;                                // menu: "A: tell a story"
+    int status_y, story_rule_y;              // story: its second line, and the rule under it
+    int story_y, row_h, rows;                // story: its text
+    int hint_y, hint_step;                   // the two lines at the bottom
+    int gap[2];                              // between two items on one line, in small and in body text
+} Layout;
+
+static const Layout BUILTIN_FONT = {74, 96, 14, 130, 146, 60, 14, 340, 64, 92, 102, 24, 12, 408, 14, {32, 40}};
+static const Layout CARD_FONT = {80, 106, 20, 152, 164, 58, 20, 348, 66, 95, 102, 24, 12, 402, 19, {27, 36}};
+static const Layout *at = &BUILTIN_FONT;
 
 static const char *const PROMPTS[] = {
     "Once upon a time",
@@ -179,19 +192,32 @@ static void screenshot_button(void) {
     note_until = wii_clock_ms() + NOTE_MS;
 }
 
+// Draws a line of items, small or body text. A tab in the text parts two items, and they get the same gap in
+// every font: a row of spaces is wide in a monospaced font and narrow in raylib's own.
+static void draw_items(int kind, const char *text, int x, int y, Color color) {
+    char item[96];
+    for (const char *end; *text; text = *end ? end + 1 : end) {
+        end = strchr(text, '\t');
+        if (!end) end = text + strlen(text);
+        snprintf(item, sizeof(item), "%.*s", (int)(end - text), text);
+        text_draw(kind, item, x, y, color);
+        x += text_width(kind, item) + at->gap[kind];
+    }
+}
+
 // Two lines at the bottom say what the buttons do. A note takes the first one's place while it shows.
 static void draw_hints(const char *first, const char *second) {
-    if (note_until && wii_clock_ms() < note_until) DrawText(note, MARGIN, HINT_Y, SMALL, YELLOW);
-    else DrawText(first, MARGIN, HINT_Y, SMALL, GRAY);
-    DrawText(second, MARGIN, HINT_Y + 14, SMALL, GRAY);
+    if (note_until && wii_clock_ms() < note_until) text_draw(TEXT_SMALL, note, MARGIN, at->hint_y, YELLOW);
+    else draw_items(TEXT_SMALL, first, MARGIN, at->hint_y, GRAY);
+    draw_items(TEXT_SMALL, second, MARGIN, at->hint_y + at->hint_step, GRAY);
 }
 
 static void draw_title(void) {
-    DrawText("iiama2.c", MARGIN, MARGIN, 30, GREEN);
-    DrawText("a tiny language model on a 2006 game console", MARGIN, MARGIN + 34, SMALL, GRAY);
+    text_draw(TEXT_TITLE, "iiama2.c", MARGIN, MARGIN, GREEN);
+    text_draw(TEXT_SMALL, "a tiny language model on a 2006 game console", MARGIN, at->subtitle_y, GRAY);
 }
 
-static int measure(const char *text) { return MeasureText(text, TEXT); }
+static int measure(const char *text) { return text_width(TEXT_BODY, text); }
 
 // ----------------------------------------------------------------------------
 // screens before the menu
@@ -208,11 +234,11 @@ static void fail(const char *message) {
     for (int frame = 0;; frame++) {
         begin_frame();
         draw_title();
-        DrawText("Cannot go on", MARGIN, 130, TEXT, RED);
+        text_draw(TEXT_BODY, "Cannot go on", MARGIN, 130, RED);
         for (int i = 0; i < lines && i < 8; i++) {
             char line[256];
             story_line(&story, i, line, sizeof(line));
-            DrawText(line, MARGIN, 162 + i * ROW_H, TEXT, RAYWHITE);
+            text_draw(TEXT_BODY, line, MARGIN, 142 + text_height(TEXT_BODY) + i * at->row_h, RAYWHITE);
         }
         draw_hints("", EXIT_HINT);
         end_frame();
@@ -224,12 +250,12 @@ static void fail(const char *message) {
 static void draw_loading(const char *what, int percent) {
     begin_frame();
     draw_title();
-    DrawText(what, MARGIN, 200, TEXT, RAYWHITE);
+    text_draw(TEXT_BODY, what, MARGIN, 200, RAYWHITE);
     if (percent >= 0) {
-        int w = SCREEN_W - 2 * MARGIN;
-        DrawRectangleLines(MARGIN, 232, w, 24, GRAY);
-        DrawRectangle(MARGIN + 3, 235, (w - 6) * percent / 100, 18, GREEN);
-        DrawText(TextFormat("%d%%", percent), MARGIN, 264, TEXT, GRAY);
+        int w = SCREEN_W - 2 * MARGIN, y = 212 + text_height(TEXT_BODY);
+        DrawRectangleLines(MARGIN, y, w, 24, GRAY);
+        DrawRectangle(MARGIN + 3, y + 3, (w - 6) * percent / 100, 18, GREEN);
+        text_draw(TEXT_BODY, TextFormat("%d%%", percent), MARGIN, y + 32, GRAY);
     }
     draw_hints("", EXIT_HINT);
     end_frame();
@@ -250,10 +276,11 @@ static void on_load_progress(int percent) {
 // ----------------------------------------------------------------------------
 // the menu
 
-static void draw_option(int y, const char *label, const char *buttons, const char *value) {
-    DrawText(label, MARGIN, y, SMALL, GRAY);
-    DrawText(buttons, SCREEN_W - MARGIN - MeasureText(buttons, SMALL), y, SMALL, GRAY);
-    DrawText(value, MARGIN, y + 14, TEXT, RAYWHITE);
+static void draw_option(int row, const char *label, const char *buttons, const char *value) {
+    int y = at->option_y + row * at->option_step;
+    text_draw(TEXT_SMALL, label, MARGIN, y, GRAY);
+    text_draw(TEXT_SMALL, buttons, SCREEN_W - MARGIN - text_width(TEXT_SMALL, buttons), y, GRAY);
+    text_draw(TEXT_BODY, value, MARGIN, y + at->option_value, RAYWHITE);
 }
 
 static void draw_menu(void) {
@@ -261,18 +288,19 @@ static void draw_menu(void) {
     wii_free_memory(&mem1, &mem2);
     begin_frame();
     draw_title();
-    DrawText(engine_model_note(), MARGIN, 96, SMALL, LIGHTGRAY);
-    DrawText(TextFormat("free: MEM1 %u KB, MEM2 %u KB  |  %s", mem1, mem2, engine_gpu_note()), MARGIN, 110, SMALL, LIGHTGRAY);
-    DrawLine(MARGIN, 130, SCREEN_W - MARGIN, 130, DARKGRAY);
+    text_draw(TEXT_SMALL, engine_model_note(), MARGIN, at->info_y, LIGHTGRAY);
+    text_draw(TEXT_SMALL, TextFormat("free: MEM1 %u KB, MEM2 %u KB  |  %s", mem1, mem2, engine_gpu_note()), MARGIN,
+              at->info_y + at->info_step, LIGHTGRAY);
+    DrawLine(MARGIN, at->menu_rule_y, SCREEN_W - MARGIN, at->menu_rule_y, DARKGRAY);
 
-    draw_option(146, "PROMPT", "LEFT / RIGHT",
+    draw_option(0, "PROMPT", "LEFT / RIGHT",
                 TextFormat("<  %s  >", PROMPTS[prompt_index][0] ? PROMPTS[prompt_index] : "(surprise me)"));
-    draw_option(206, "TEMPERATURE", "UP / DOWN",
+    draw_option(1, "TEMPERATURE", "UP / DOWN",
                 TextFormat("%.1f%s", temperature / 10.0, temperature ? "" : "   greedy: the same story every time"));
-    draw_option(266, "ENGINE", "+ / -   or   R / L", TextFormat("<  %s  >", engine_name(engine)));
+    draw_option(2, "ENGINE", "+ / -   or   R / L", TextFormat("<  %s  >", engine_name(engine)));
 
-    DrawText("A: tell a story", MARGIN, 340, TEXT, YELLOW);
-    draw_hints("", "2 / Z: screenshot        " EXIT_HINT);
+    text_draw(TEXT_BODY, "A: tell a story", MARGIN, at->go_y, YELLOW);
+    draw_hints("", "2 / Z: screenshot\t" EXIT_HINT);
     end_frame();
 }
 
@@ -300,33 +328,34 @@ static int top; // the first line of the story on screen
 
 static void draw_story(int state, int tokens, double tok_s) {
     static const char *const STATES[] = {"telling", "done", "stopped"};
-    int lines = story_wrap(&story, STORY_W, measure);
-    int last_top = lines > STORY_ROWS ? lines - STORY_ROWS : 0;
+    int lines = story_wrap(&story, STORY_W, measure), rows = at->rows;
+    int last_top = lines > rows ? lines - rows : 0;
     if (state == TELLING || top > last_top) top = last_top; // a story being told shows its end
     if (top < 0) top = 0;
 
     begin_frame();
-    DrawText(engine_name(engine), MARGIN, MARGIN, TEXT, GREEN);
-    DrawText(STATES[state], SCREEN_W - MARGIN - MeasureText(STATES[state], TEXT), MARGIN, TEXT, state == TELLING ? YELLOW : GRAY);
-    DrawText(TextFormat("%d tokens     %.1f tok/s     temperature %.1f", tokens, tok_s, temperature / 10.0), MARGIN,
-             MARGIN + 24, TEXT, YELLOW);
-    DrawLine(MARGIN, 92, SCREEN_W - MARGIN, 92, DARKGRAY);
+    text_draw(TEXT_BODY, engine_name(engine), MARGIN, MARGIN, GREEN);
+    text_draw(TEXT_BODY, STATES[state], SCREEN_W - MARGIN - text_width(TEXT_BODY, STATES[state]), MARGIN,
+              state == TELLING ? YELLOW : GRAY);
+    draw_items(TEXT_BODY, TextFormat("%d tokens\t%.1f tok/s\ttemperature %.1f", tokens, tok_s, temperature / 10.0), MARGIN,
+               at->status_y, YELLOW);
+    DrawLine(MARGIN, at->story_rule_y, SCREEN_W - MARGIN, at->story_rule_y, DARKGRAY);
 
-    for (int row = 0; row < STORY_ROWS && top + row < lines; row++) {
+    for (int row = 0; row < rows && top + row < lines; row++) {
         char line[256];
         story_line(&story, top + row, line, sizeof(line));
-        DrawText(line, MARGIN, STORY_Y + row * ROW_H, TEXT, RAYWHITE);
+        text_draw(TEXT_BODY, line, MARGIN, at->story_y + row * at->row_h, RAYWHITE);
     }
-    if (lines > STORY_ROWS) { // a scroll bar: how much of the story is on screen, and which part
-        int track = STORY_ROWS * ROW_H - 4, x = SCREEN_W - MARGIN - 4;
-        DrawRectangle(x, STORY_Y, 4, track, DARKGRAY);
-        DrawRectangle(x, STORY_Y + track * top / lines, 4, track * STORY_ROWS / lines, LIGHTGRAY);
+    if (lines > rows) { // a scroll bar: how much of the story is on screen, and which part
+        int track = rows * at->row_h - 4, x = SCREEN_W - MARGIN - 4;
+        DrawRectangle(x, at->story_y, 4, track, DARKGRAY);
+        DrawRectangle(x, at->story_y + track * top / lines, 4, track * rows / lines, LIGHTGRAY);
     }
 
-    if (state == TELLING) draw_hints("", "B: stop        " EXIT_HINT);
+    if (state == TELLING) draw_hints("", "B: stop\t" EXIT_HINT);
     else
-        draw_hints(lines > STORY_ROWS ? "A: another story        1 / Y: menu        UP / DOWN: scroll" : "A: another story        1 / Y: menu",
-                   "2 / Z: screenshot        " EXIT_HINT);
+        draw_hints(lines > rows ? "A: another story\t1 / Y: menu\tUP / DOWN: scroll" : "A: another story\t1 / Y: menu",
+                   "2 / Z: screenshot\t" EXIT_HINT);
     end_frame();
 }
 
@@ -435,6 +464,26 @@ static int after_story(void) {
 
 // ----------------------------------------------------------------------------
 
+// The font is optional, and it comes last: by now the weights have the MEM1 they need, and what the font
+// asks for comes from MEM2 (see text.h). So the screens before the menu are in raylib's built-in font.
+static void load_font(void) {
+    char path[64];
+    snprintf(path, sizeof(path), "%s", card_path("ui/font.ttf"));
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        say("font: no %s, so the text stays in raylib's built-in font", path);
+        return;
+    }
+    fclose(f);
+    unsigned long long start = wii_clock_us();
+    int failed = text_load(path);
+    say("font: %s", text_note());
+    if (failed) return;
+    at = &CARD_FONT;
+    say("font: loaded in %llu ms", (wii_clock_us() - start) / 1000);
+    log_memory("with the font loaded");
+}
+
 // autoplay.txt: optional lines "engine N" and "prompt N" (0-based, in menu order) and "temp X", as in the
 // console app. "screenshot" saves pictures on the way: ui_loading.bmp, ui_menu.bmp, and ui_story.bmp once
 // the story has ended. "poweroff" then turns the console off, which ends a run in the Dolphin emulator.
@@ -492,6 +541,7 @@ int main(int argc, char **argv) {
     say("%s", engine_gpu_note());
     log_memory("with the weights uploaded");
     if (autoplay.selftest) say("%s", engine_selftest());
+    load_font();
     if (engine < 0 || !engine_available(engine)) engine = engine_fastest();
 
     for (;;) {
