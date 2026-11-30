@@ -82,16 +82,16 @@ static const int8_t *stack_row(const Stack *w, int row, int cols, int gs, const 
 }
 
 static int g_ready;
+static int g_shared;           // the app called GX_Init and draws with GX too (gxm_share_gx)
+static int g_state_set;        // set_state()'s GPU state is still loaded (gxm_forget_state)
 static int g_mode = GXM_CLAMP8;
 static float g_headroom = 0.5f;
-static int g_layout = -1;      // which static TEV setup is loaded
 // Framebuffer copies land in g_hot when they fit. It's allocated before the model (gxm_reserve), so it's
 // in MEM1, which the CPU streams ~2.8x faster than MEM2 (408 vs 147 MB/s on a Wii); g_readbuf is MEM2.
 #define HOT_BYTES (128 * 1024)
 static uint8_t *g_hot, *g_readbuf;
 static uint8_t *g_copy;        // the buffer the latest copy went to
 static float g_xscale[MAX_PASSES]; // per-pass activation scale
-static uint16_t g_token;       // the latest draw-sync token (put_token)
 static float *g_acc;           // run_rows' per-row sums
 static int g_acc_n;
 static int16_t *g_partials;    // only while hashing
@@ -109,21 +109,17 @@ int gxm_reserve(void) {
 
 static uint8_t *copy_buf(size_t bytes) { return g_hot && bytes <= HOT_BYTES ? g_hot : g_readbuf; }
 
-int gxm_init(void) {
-    if (g_ready) return 0;
-    void *fifo = memalign(32, FIFO_SIZE);
-    g_readbuf = (uint8_t *)memalign(32, EFB_W * EFB_H * 4);
-    if (!fifo || !g_readbuf) return llm_set_error("out of memory setting up the GPU");
-    memset(fifo, 0, FIFO_SIZE);
-    GX_Init(fifo, FIFO_SIZE);
+static uint16_t g_token;       // the latest draw-sync token (put_token)
+static int g_layout = -1;      // which static TEV setup is loaded
+
+// All the GPU state the matmuls draw with, apart from what load_layout() and each pass set. Once is enough
+// while nothing else draws. An app that draws too says so with gxm_forget_state(), and the next matmul
+// comes back here.
+static void set_state(void) {
+    // Whatever was drawn before has to be through the GPU first. wait_token() compares against the token
+    // register, and a token of somebody else's that only arrives there later would look like one of ours.
+    GX_DrawDone();
     g_token = GX_GetDrawSync();
-    for (int b = 0; b < 256; b++) {
-        g_lut_c8[b] = (float)(b - 128);
-        g_lut_hi[b] = (float)(8 * (b - 128));
-        g_lut_lo[b] = (float)(b & 7);
-        g_lut_bl[0][b] = (float)(b - BLEND_A0); // even pass count
-        g_lut_bl[1][b] = (float)(b - BLEND_A0 - BLEND_C0);
-    }
 
     GXColor black = {0, 0, 0, 0};
     GX_SetCopyClear(black, GX_MAX_Z24);
@@ -168,6 +164,31 @@ int gxm_init(void) {
         GX_LoadTexMtxImm(t, GX_TEXMTX0 + 3 * j, GX_MTX2x4);
         GX_SetTexCoordGen(GX_TEXCOORD0 + j, GX_TG_MTX2x4, GX_TG_TEX0, GX_TEXMTX0 + 3 * j);
     }
+    g_layout = -1;
+    g_state_set = 1;
+}
+
+void gxm_share_gx(void) { g_shared = 1; }
+
+void gxm_forget_state(void) { g_state_set = 0; }
+
+int gxm_init(void) {
+    if (g_ready) return 0;
+    void *fifo = g_shared ? NULL : memalign(32, FIFO_SIZE);
+    g_readbuf = (uint8_t *)memalign(32, EFB_W * EFB_H * 4);
+    if ((!g_shared && !fifo) || !g_readbuf) return llm_set_error("out of memory setting up the GPU");
+    if (!g_shared) {
+        memset(fifo, 0, FIFO_SIZE);
+        GX_Init(fifo, FIFO_SIZE);
+    }
+    for (int b = 0; b < 256; b++) {
+        g_lut_c8[b] = (float)(b - 128);
+        g_lut_hi[b] = (float)(8 * (b - 128));
+        g_lut_lo[b] = (float)(b & 7);
+        g_lut_bl[0][b] = (float)(b - BLEND_A0); // even pass count
+        g_lut_bl[1][b] = (float)(b - BLEND_A0 - BLEND_C0);
+    }
+    set_state();
     g_ready = 1;
     return 0;
 }
@@ -784,6 +805,7 @@ static void run_rows(GxMat *g, float *xout, const float *x) {
 }
 
 static void run(GxMat *g, float *xout, const float *x) {
+    if (!g_state_set) set_state();
     if (g->kind == SCALES_BLEND) {
         run_blend(g, xout, x);
         return;
@@ -893,6 +915,7 @@ float gxm_time_draws(void *gpu, int stages, int fmt, int tiny) {
     uint8_t kb[16], neg[16];
     memset(kb, 100, sizeof(kb));
     memset(neg, 0, sizeof(neg));
+    if (!g_state_set) set_state();
     g_layout = -1;
     load_layout(LAYOUT_BLEND);
     if (fmt < 0)
