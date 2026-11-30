@@ -89,6 +89,10 @@ All four engines tell their stories there. Picked by hand in the menu, at a temp
 
 **A font of your own.** Put a TTF or OTF file at `SD:/llama/ui/font.ttf`, and the menu and the story are drawn in it: lines 24 pixels tall for the story, 18 for the hints and 36 for the title. A monospaced font fits best, at 45 letters to a line of the story. Without the file the text stays in raylib's built-in font. The font is loaded last, once the model and its textures are in memory. Its three sizes take about 1 MB, and asked for that late, the memory comes from MEM2 and the weights keep their place in MEM1. That is also why the two loading screens are still in the built-in font. On a real Wii a font file of 80 KB loads in 130 ms, and a redraw of the story costs what it does in the built-in font, about 3 ms.
 
+![The menu in a font from the card: the prompt, the temperature and the engine, each with its buttons](docs/ui-font.png)
+
+<sub>The menu in Berkeley Mono, loaded from the card. The Wii build in Dolphin, captured by the app's own screenshot feature.</sub>
+
 Every run writes `SD:/llama/ui_log.txt`: the model, free memory, and each story with its speed and what the redraws cost. `autoplay.txt` works as in the console app and knows more lines: `screenshot` saves `ui_loading.bmp`, `ui_menu.bmp` and `ui_story.bmp` on the way, and `poweroff` turns the console off after the story, which ends a headless Dolphin run. For tests there are `selftest` (logs the bench's selftest sums), `midshot N` (saves `ui_telling.bmp` at token N), `stop N` (stops the story there, as B would) and `shots N` (presses the screenshot button N times on the finished story).
 
 ## The GPU
@@ -340,7 +344,7 @@ Note that the default build sums each matmul row with 4 accumulators for speed, 
 | `tools/cost_model.py` | Costs each engine on a real Wii, fitted to one. |
 | `tools/dolphin_bench.sh` | Runs the bench mode headless in Dolphin. |
 | `tools/pad_dol.py` | Pads DOL sections so newer Dolphin will boot them. |
-| `docs/` | The photo, the Dolphin screenshot and the raylib screen's. |
+| `docs/` | The photo, the Dolphin screenshot and the raylib screen's two. |
 
 ## Ideas for next steps
 
