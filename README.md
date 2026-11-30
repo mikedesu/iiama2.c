@@ -10,7 +10,7 @@ The Wii does technically have a GPU. Hollywood is fixed-function, with no shader
 
 <sub>The first run on real hardware: stories15M on the CPU engine, on a TV through an HDMI adapter. The GPU engines told garbage stories on that run (the self-test hashes on screen are wrong); see [Dolphin vs a real Wii](#dolphin-vs-a-real-wii) for why.</sub>
 
-**Status:** runs on a real Wii, where the GPU path matches a bit-exact simulator. The fastest engine does 61.9 tok/s with stories15M (55.7 at the app's default sampling temperature), 4.9x the CPU alone (which got faster too: 12.7 tok/s, up from 7.4). See [Speed](#speed-on-a-real-wii).
+**Status:** runs on a real Wii, where the GPU path matches a bit-exact simulator. The fastest engine does 65.2 tok/s with stories15M, 4.3x the CPU alone (which got faster too: 15.1 tok/s, up from 7.4). See [Speed](#speed-on-a-real-wii).
 
 ## Quick start
 
@@ -83,7 +83,9 @@ Copy `ui/iiama2-ui.dol` to `SD:/apps/iiama2-ui/boot.dol` along with `ui/meta.xml
 
 The controls are the console app's, with two differences: START on a GameCube pad has to be held for a second to exit, and UP / DOWN scroll a finished story. While a story is told, the screen is redrawn four times a second and the controllers are read after every token.
 
-raylib runs on devkitPro's SDL2 and on OpenGX, which implements OpenGL 1.x over GX. raylib and the matmuls take turns on the graphics chip: `ui/handover.c` puts raylib's GPU state back before every frame, and tells the engine to set its own again before its next matmul. On a real Wii a redraw of the story costs the engine 2 to 4 ms, a handover about 0.05 ms and a read of the controllers 0.035 ms. The 256-token story in the picture ran at 55.6 tok/s with 17 redraws and 238 reads, and would have run at 56.5 without them.
+raylib runs on devkitPro's SDL2 and on OpenGX, which implements OpenGL 1.x over GX. raylib and the matmuls take turns on the graphics chip: `ui/handover.c` puts raylib's GPU state back before every frame, and tells the engine to set its own again before its next matmul. On a real Wii a redraw of the story costs the engine 2 to 4 ms, a handover about 0.05 ms and a read of the controllers 0.04 to 0.09 ms. The 256-token story in the picture ran at 55.6 tok/s with 17 redraws and 238 reads, and would have run at 56.5 without them.
+
+All four engines tell their stories there. Picked by hand in the menu, at a temperature of 0.7 or 0.8, stories of about 200 tokens ran at 51.5 tok/s on GPU fast, 26.7 on split, 23.0 on GPU exact and 14.2 on the CPU.
 
 Every run writes `SD:/llama/ui_log.txt`: the model, free memory, and each story with its speed and what the redraws cost. `autoplay.txt` works as in the console app and knows more lines: `screenshot` saves `ui_loading.bmp`, `ui_menu.bmp` and `ui_story.bmp` on the way, and `poweroff` turns the console off after the story, which ends a headless Dolphin run. For tests there are `selftest` (logs the bench's selftest sums), `midshot N` (saves `ui_telling.bmp` at token N) and `stop N` (stops the story there, as B would).
 
@@ -137,14 +139,16 @@ The engine computes `exp` itself now (see [below](#own-exp-and-a-cheaper-sampler
 
 ### Speed on a real Wii
 
-stories15M, int8, the bench's 64-token story, greedy and at the app's default sampling settings (see [below](#running-it-on-a-real-wii)):
+stories15M, int8, the bench's 64-token story, greedy (see [below](#running-it-on-a-real-wii)):
 
-| Engine | tok/s, greedy | vs CPU | tok/s, temperature 0.8 |
-|---|---|---|---|
-| CPU | 12.66 | 1x | 12.47 |
-| split | 25.37 | 2.0x | 24.49 |
-| GPU, fast | 61.89 | 4.9x | 55.70 |
-| GPU, exact | 23.05 | 1.8x | 22.32 |
+| Engine | tok/s | vs CPU |
+|---|---|---|
+| CPU | 15.06 | 1x |
+| split | 29.48 | 2.0x |
+| GPU, fast | 65.22 | 4.3x |
+| GPU, exact | 25.25 | 1.7x |
+
+Before the app turned on the [L2 cache's extra features](#the-l2-caches-extra-features), the four ran at 12.66, 25.37, 61.89 and 23.05 tok/s, and at 12.47, 24.49, 55.70 and 22.32 with the app's default sampling settings (temperature 0.8). The sampled bench has not been run again since.
 
 How it got there, one round of changes at a time:
 
@@ -157,6 +161,7 @@ How it got there, one round of changes at a time:
 | Paired singles for the CPU's int8 matmul and attention, `sqrtf` once per layer | 12.57 | 25.01 | 53.62 | 22.77 |
 | Tall, narrow pass regions for GPU fast's layers | 12.57 | 25.00 | 59.89 | 22.75 |
 | Own `exp` for SiLU and softmax, a sampler without divides | 12.66 | 25.37 | 61.89 | 23.05 |
+| The L2 cache's extra features (`L2Enhance()`) | 15.06 | 29.48 | 65.22 | 25.25 |
 
 In between, stacking wq, wk and wv into one GPU matrix, and w1 with w3, cut GPU fast's draws by a third and made it slower (42.6 tok/s): stacked w1|w3 drew in 128x4 regions, 3-4x slower per pixel than w2 in 24x4. That's what sent the probes after region shapes. Stacked in narrow regions it still loses to two separate matmuls, so the engines don't stack.
 
@@ -190,7 +195,7 @@ libogc's `L2Enhance()` turns on three features of the Wii's L2 cache that are of
 | split | 25.38 | 29.49 | +16.2% |
 | GPU, fast | 62.19 | 65.62 | +5.5% |
 
-The loops that stream memory are the ones that gain: the CPU's int8 matmuls went from 76.6 to 64.2 ms a token, and GPU fast's readback from 324 to 289 ms for 64 tokens. Loops on small buffers, like softmax and SiLU, stayed where they were. An app built on SDL has this on already, since SDL's Wii `main()` calls `L2Enhance()`. The console app calls it once the model is loaded, and its bench says so in its output. The other tables here were measured before that, without it.
+The loops that stream memory are the ones that gain: the CPU's int8 matmuls went from 76.6 to 64.2 ms a token, and GPU fast's readback from 324 to 289 ms for 64 tokens. Loops on small buffers, like softmax and SiLU, stayed where they were. An app built on SDL has this on already, since SDL's Wii `main()` calls `L2Enhance()`. The console app calls it once the model is loaded, and its bench says so in its output. That build's bench is the speed table at the top of this section and the last of the rounds, with GPU exact, which the run above left out. The two breakdowns of a GPU-fast token were measured before it.
 
 #### Own exp and a cheaper sampler
 
@@ -232,6 +237,8 @@ Put an empty `bench.txt` in `SD:/llama/` and the app runs every engine on the sa
 ```sh
 uv run tools/tev_sim/check_dolphin.py models/stories15M.bin models/tokenizer.bin bench_out.txt
 ```
+
+The six selftest sums are the exact part of that check. The stories compare numpy's float math with the C engine's, and where the two part ways depends on the numpy build. On x86-64, numpy 1.26.4 tells GPU exact's 64 tokens as the console does and leaves GPU fast's story after 80 characters. numpy 2.5.5 leaves GPU exact's after 192 characters and GPU fast's after 250.
 
 If the GPU engines disagree with the CPU, put an empty `probe.txt` in `SD:/llama/` as well. The app then runs `source/gx_probe.c` first: small draws that test texture sampling, the konst registers, a color register's value and how out-of-range pixels are written, one multiply-add stage over every weight byte, the exact11 halving stages, blending and how 16-bit texels widen to 8 bits, plus raw dumps of real matmuls (each hashed three times, and two of them dumped as floats), then the timings above. After the timings come the region-shape and DSP probes. It writes `SD:/llama/probe.bin` and `probe_out.txt`, and this says what came out different and how:
 
@@ -331,7 +338,7 @@ Note that the default build sums each matmul row with 4 accumulators for speed, 
 | `tools/cost_model.py` | Costs each engine on a real Wii, fitted to one. |
 | `tools/dolphin_bench.sh` | Runs the bench mode headless in Dolphin. |
 | `tools/pad_dol.py` | Pads DOL sections so newer Dolphin will boot them. |
-| `docs/` | The photo and the Dolphin screenshot. |
+| `docs/` | The photo, the Dolphin screenshot and the raylib screen's. |
 
 ## Ideas for next steps
 
