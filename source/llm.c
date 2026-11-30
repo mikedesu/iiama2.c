@@ -692,7 +692,6 @@ float *llm_forward(LlmModel *m, int token, int pos) {
 #ifdef GEKKO
     // paired-single attention: int8 KV, whole octets per head, and 8-byte aligned q and xb for psq_l
     int ps_attn = kv8 && head_size % 8 == 0 && ((uintptr_t)m->q & 7) == 0 && ((uintptr_t)m->xb & 7) == 0;
-    if (ps_attn) __asm__ volatile("mtspr 919, %0" : : "r"(GQR_S8)); // GQR7: load s8, unscaled
 #endif
     for (int l = 0; l < p->n_layers; l++) {
         LlmLayer *w = &m->layers[l];
@@ -742,6 +741,13 @@ float *llm_forward(LlmModel *m, int token, int pos) {
 
         // multihead attention (sqrtf is a software loop on the Wii, and errno keeps GCC from hoisting it)
         float sqrt_hs = sqrtf(head_size);
+#ifdef GEKKO
+        // GQR7: load s8, unscaled. Set here, in every layer, and not once per token: a GPU matmul may block
+        // (GX_DrawDone), and libogc 3.2.1 brings a thread that blocked back with the GQRs it had when an
+        // interrupt last switched it out. With GQR7 lost, the loads below read the int8 keys as floats:
+        // garbage in Dolphin, an alignment exception on a real Wii. Nothing from here to the loads blocks.
+        if (ps_attn) __asm__ volatile("mtspr 919, %0" : : "r"(GQR_S8));
+#endif
         for (int h = 0; h < p->n_heads; h++) {
             int kh = h / kv_mul;
             float *q = m->q + h * head_size;

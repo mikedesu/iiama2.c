@@ -256,6 +256,12 @@ Four cautions:
 
 The first build matched the simulator bit for bit in Dolphin and told garbage stories on a real Wii. The probes found why: **Dolphin starts every pixel's TEV registers from the values set with `GX_SetTevColor`, but a real Wii doesn't reset PREV between pixels.** As far as the probes can tell, each pixel's PREV starts with whatever an earlier pixel left there, so the matmul's starting sum of 128 (or 0) was leftover garbage, and repeated runs of the same matmul gave different results. Everything else the probes test matched Dolphin exactly. The fix is to never read PREV before writing it: stage 0 takes its starting value from a constant input (`GX_CC_HALF`, `GX_CC_ZERO`, or the C0 register for the blended passes) instead.
 
+### libogc 3.2.1 and the paired-single registers
+
+`psq_l` takes its data type from a GQR register. libogc 3.2.1 saves and restores those registers when it switches threads, but it saves them only when an interrupt takes a thread off the CPU. A thread that blocks by itself (`GX_DrawDone`, `VIDEO_WaitVSync`, a mutex) comes back with the GQRs it had at the last such interrupt. So a GQR has to be set right before the loop that uses it, with nothing that can block in between.
+
+The attention code used to set GQR7 once per token. That is enough while every wait before attention is a busy one, which holds for GPU fast in the console app. GPU exact waits in `GX_DrawDone` in every layer, and so does any engine in an app that also draws. The loads then read the int8 keys as floats. In Dolphin that gave a story of `<unk>` tokens with every selftest sum right. On a real Wii it is the likely cause of the alignment exception that GPU exact hits when built against libogc 3.2.1: the same loads, at addresses that are not multiples of 4. `llm.c` now sets GQR7 in every layer, right before attention. With that, GPU exact tells the simulator's story in Dolphin again. It has not run on a real Wii since.
+
 ## How it was checked
 
 Output was compared token for token, with greedy decoding and seeded sampling, against upstream llama2.c on randomly initialized checkpoints that exercise GQA, unshared classifiers, and odd group sizes. Comparisons covered:
