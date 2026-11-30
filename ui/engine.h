@@ -20,6 +20,9 @@ typedef struct {
 
 // Looks for /llama/model.bin on the SD card, then on a USB drive. Nonzero: there is none, and
 // engine_error() says so. engine_root() is that device from then on.
+//
+// A file /llama/model.txt there picks a second model: its first line names a folder under /llama/ (up to
+// 24 letters, digits, '-' and '_'), and engine_load() takes model.bin and tokenizer.bin from that folder.
 int engine_find(void);
 // Loads the model and its tokenizer from there. Returns nonzero on failure, and engine_error() says why.
 int engine_load(EngineProgressFn progress);
@@ -28,6 +31,7 @@ void engine_start_gpu(void);
 
 const char *engine_error(void);
 const char *engine_root(void);     // "sd:" or "usb:"
+const char *engine_folder(void);   // "" for the card's own model, "NAME/" for the one model.txt picked
 int engine_context(void);          // the longest story the model can tell, in tokens
 const char *engine_name(int engine);
 int engine_available(int engine);

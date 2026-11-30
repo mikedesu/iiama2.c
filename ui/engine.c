@@ -1,5 +1,6 @@
 #include "engine.h"
 
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -28,10 +29,12 @@ static LlmModel model;
 static LlmTokenizer tokenizer;
 static const char *root = "sd:";
 static int gpu_classifier, gpu_layers; // what got uploaded
+static char folder[26];                // "NAME/" when /llama/model.txt picks a second model, else ""
 static char model_note[96], gpu_note[160] = "GPU off", gpu_stats[160];
 
 const char *engine_error(void) { return llm_error(); }
 const char *engine_root(void) { return root; }
+const char *engine_folder(void) { return folder; }
 int engine_context(void) { return model.c.seq_len; }
 const char *engine_name(int engine) { return ENGINES[engine].name; }
 const char *engine_model_note(void) { return model_note; }
@@ -60,6 +63,20 @@ static int file_exists(const char *path) {
     return f != NULL;
 }
 
+// The first line of /llama/model.txt, as far as it is a folder's name.
+static void read_folder(void) {
+    char path[64], line[64] = "";
+    int n = 0;
+    snprintf(path, sizeof(path), "%s/llama/model.txt", root);
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    if (!fgets(line, sizeof(line), f)) line[0] = '\0';
+    fclose(f);
+    for (const char *c = line; n < 24 && (isalnum((unsigned char)*c) || *c == '-' || *c == '_'); c++) folder[n++] = *c;
+    if (n) folder[n++] = '/';
+    folder[n] = '\0';
+}
+
 int engine_find(void) {
     static const char *const ROOTS[] = {"sd:", "usb:"};
     char path[64];
@@ -67,6 +84,7 @@ int engine_find(void) {
         snprintf(path, sizeof(path), "%s/llama/model.bin", ROOTS[i]);
         if (!file_exists(path)) continue;
         root = ROOTS[i];
+        read_folder();
         return 0;
     }
     return llm_set_error("No model found. Put model.bin and tokenizer.bin in /llama/ on the SD card.");
@@ -75,9 +93,9 @@ int engine_find(void) {
 int engine_load(EngineProgressFn progress) {
     char path[64];
     gxm_reserve(); // before the model, so that the buffer for the GPU's framebuffer copies lands in MEM1
-    snprintf(path, sizeof(path), "%s/llama/model.bin", root);
+    snprintf(path, sizeof(path), "%s/llama/%smodel.bin", root, folder);
     if (llm_load_model(&model, path, on_progress, progress)) return -1;
-    snprintf(path, sizeof(path), "%s/llama/tokenizer.bin", root);
+    snprintf(path, sizeof(path), "%s/llama/%stokenizer.bin", root, folder);
     if (llm_load_tokenizer(&tokenizer, path, model.c.vocab_size)) return -1;
 
     const LlmConfig *c = &model.c;

@@ -95,6 +95,8 @@ All four engines tell their stories there. Picked by hand in the menu, at a temp
 
 Every run writes `SD:/llama/ui_log.txt`: the model, free memory, and each story with its speed and what the redraws cost. `autoplay.txt` works as in the console app and knows more lines: `screenshot` saves `ui_loading.bmp`, `ui_menu.bmp` and `ui_story.bmp` on the way, and `poweroff` turns the console off after the story, which ends a headless Dolphin run. For tests there are `selftest` (logs the bench's selftest sums), `midshot N` (saves `ui_telling.bmp` at token N), `stop N` (stops the story there, as B would) and `shots N` (presses the screenshot button N times on the finished story).
 
+**A second model.** A file `SD:/llama/model.txt` whose first line names a folder under `/llama/` makes this app load that folder's `model.bin` and `tokenizer.bin`, and leaves the card's own model where it is. Without the file nothing changes. The console app's bench does the same for a line `model NAME` in `bench.txt`.
+
 ## The GPU
 
 Each TEV stage computes `d ± lerp(a, b, c)` on 8-bit inputs, with an 11-bit signed register carried from stage to stage. Set it up right and that's a multiply-accumulate:

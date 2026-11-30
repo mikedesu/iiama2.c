@@ -575,6 +575,7 @@ int main(int argc, char **argv) {
     SDL_GL_SetSwapInterval(0); // the progress bar should not wait for the TV either
     if (engine_load(on_load_progress)) fail(engine_error());
     say("model: %s", engine_model_note());
+    if (engine_folder()[0]) say("model folder: llama/%s", engine_folder());
     log_memory("with the model loaded");
     draw_loading("Uploading the weights to the GPU", -1);
     engine_start_gpu();
