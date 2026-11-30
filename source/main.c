@@ -394,6 +394,7 @@ static void run_bench(LlmModel *m, LlmTokenizer *t, const char *root) {
     int steps = 64, poweroff = 0;
     int skip = 0; // "skip N": leave engine N (an index into ENGINES) out. A mode left with no engine skips its selftest too.
     float temp = 0.0f; // "temp X": after the greedy runs, every engine again sampling at X (top-p 0.9, seed 1)
+    int l2 = 0; // "l2enhance": then all of those runs once more, with libogc's L2Enhance() called before them
     snprintf(path, sizeof(path), "%s/llama/bench.txt", root);
     FILE *f = fopen(path, "r");
     if (f) {
@@ -404,6 +405,7 @@ static void run_bench(LlmModel *m, LlmTokenizer *t, const char *root) {
             if (strncmp(line, "steps ", 6) == 0) steps = atoi(line + 6);
             if (sscanf(line, "skip %d", &n) == 1 && n >= 0 && n < N_ENGINES) skip |= 1 << n;
             if (sscanf(line, "temp %f", &temp) == 1 && (temp < 0.0f || temp > 1.5f)) temp = 0.0f;
+            if (strncmp(line, "l2enhance", 9) == 0) l2 = 1;
         }
         fclose(f);
     }
@@ -441,9 +443,14 @@ static void run_bench(LlmModel *m, LlmTokenizer *t, const char *root) {
     if (ps_total) report("paired singles: %d of %d int8 matmul and attention outputs differ from the scalar loops\n", ps_bad, ps_total);
 
     LlmSampler s;
-    for (int run = 0; run < N_ENGINES * (temp > 0.0f ? 2 : 1); run++) {
+    int runs = N_ENGINES * (temp > 0.0f ? 2 : 1);
+    for (int run = 0; run < runs * (l2 ? 2 : 1); run++) {
+        // The same runs again in the same boot, so nothing differs but the L2 cache's settings: its extra
+        // features (64-byte fetches, a second castout buffer, a second miss under way) that libogc leaves
+        // off and SDL's Wii main() turns on. The memory-bound loops are what they could speed up.
+        if (run == runs) L2Enhance();
         int e = run % N_ENGINES;
-        float tp = run < N_ENGINES ? 0.0f : temp;
+        float tp = run % runs < N_ENGINES ? 0.0f : temp;
         if (!engine_ok(e) || (skip >> e & 1)) continue;
         apply_engine(m, e);
         gxm_reset_stats();
@@ -458,8 +465,9 @@ static void run_bench(LlmModel *m, LlmTokenizer *t, const char *root) {
         int pos = llm_generate(m, t, &s, PROMPTS[0], steps, bench_token, NULL, clock_ms, &ms);
         unsigned long total = clock_ms() - t0;
         llm_free_sampler(&s);
-        char name[64];
-        snprintf(name, sizeof(name), tp > 0.0f ? "%s, temperature %.1f" : "%s", ENGINES[e].name, tp);
+        char name[96];
+        int n = snprintf(name, sizeof(name), tp > 0.0f ? "%s, temperature %.1f" : "%s", ENGINES[e].name, tp);
+        if (run >= runs) snprintf(name + n, sizeof(name) - n, ", L2Enhance on");
         report("\n[%s] %d tokens, %lu ms total, %.2f tok/s after the first token\n", name, pos, total,
                pos > 1 && ms > 0 ? (pos - 1) * 1000.0 / ms : 0.0);
         print_gpu_stats(report);
