@@ -28,6 +28,9 @@ int engine_find(void);
 int engine_load(EngineProgressFn progress);
 // Uploads the weights to the GPU as textures, as far as they fit. Engines that need more stay unavailable.
 void engine_start_gpu(void);
+// Gives everything back: the GPU's copies, the engine's buffers, the model and its tokenizer. For an app
+// that does other things too. After it engine_find() and the two calls above start over.
+void engine_unload(void);
 
 const char *engine_error(void);
 const char *engine_root(void);     // "sd:" or "usb:"

@@ -22,6 +22,10 @@ int text_load(const char *path);
 // After text_load(): one line about what was loaded, or about why nothing was.
 const char *text_note(void);
 
+// Gives the three sizes' textures and tables back. The text is in raylib's built-in font again, and
+// text_load() can be called anew.
+void text_unload(void);
+
 int text_height(int kind);                  // of a line of that kind, in pixels
 int text_width(int kind, const char *text); // of one line of text
 void text_draw(int kind, const char *text, int x, int y, Color color);

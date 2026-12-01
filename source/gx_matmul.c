@@ -442,6 +442,41 @@ int gxm_upload_model(LlmModel *m, int layers, size_t *bytes) {
     return rc;
 }
 
+void gxm_unload_model(LlmModel *m) {
+    gxm_free(m->cls.gpu);
+    m->cls.gpu = NULL;
+    for (int l = 0; m->layers && l < m->c.n_layers; l++) {
+        LlmLayer *L = &m->layers[l];
+        LlmMatrix *w[7] = {&L->wq, &L->wk, &L->wv, &L->wo, &L->w1, &L->w2, &L->w3};
+        for (int i = 0; i < 7; i++) {
+            gxm_free(w[i]->gpu);
+            w[i]->gpu = NULL;
+        }
+        gxm_free(L->gpu_qkv);
+        gxm_free(L->gpu_w13);
+        L->gpu_qkv = L->gpu_w13 = NULL;
+    }
+    m->gpu_matmul = NULL;
+    m->gpu_matmul_group = NULL;
+}
+
+void gxm_shutdown(void) {
+    // Whatever was drawn with the textures has to be through the GPU before their memory is anybody else's.
+    if (g_ready) GX_DrawDone();
+    free(g_hot);
+    free(g_readbuf);
+    free(g_acc);
+    free(g_partials);
+    g_hot = g_readbuf = g_copy = NULL;
+    g_acc = NULL;
+    g_acc_n = 0;
+    g_partials = NULL;
+    g_last_copy = NULL;
+    g_layout = -1;
+    g_ready = 0; // gxm_init sets everything up again. g_state_set stays: gxm_forget_state still has to tell
+                 // an app that shares GX whether the GPU's state is the matmuls'
+}
+
 // Activation quantization for n columns with one scale. Must match quantize_x in gxmatmul.py exactly:
 // one division per call, and rounding to nearest-even by adding and subtracting 1.5 * 2^23 (exact for
 // 0 <= t < 2^22) instead of calling rintf, all in separately rounded float operations.

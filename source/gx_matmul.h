@@ -48,6 +48,13 @@ void gxm_free(void *gpu);
 // matrix (LlmLayer.gpu_qkv), and so do w1, w3 (gpu_w13), or one by one if a stack doesn't fit.
 int gxm_upload_model(LlmModel *m, int layers, size_t *bytes);
 
+// The way back, for an app that does other things too and wants the memory for them. gxm_unload_model frees
+// every GPU copy that gxm_upload_model made for the model, whose own weights stay. gxm_shutdown, after it,
+// gives back what gxm_reserve and gxm_init took. Both can then be called again, for this model or another.
+// An app that does not share GX keeps the FIFO it gave to GX_Init: GX has no call that hands one back.
+void gxm_unload_model(LlmModel *m);
+void gxm_shutdown(void);
+
 void gxm_matmul(void *gpu, float *xout, const float *x); // an LlmGpuMatmulFn
 // An LlmGpuMatmulGroupFn: matrices with the same columns times the same x. In GPU fast their passes go to the
 // GPU as one run, so it draws the next matrix while the CPU still adds the last passes of the one before up.

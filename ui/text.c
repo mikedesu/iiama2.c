@@ -82,6 +82,15 @@ int text_load(const char *path) {
 
 const char *text_note(void) { return note; }
 
+void text_unload(void) {
+    if (!from_file) return;
+    for (int kind = 0; kind < TEXT_KINDS; kind++) {
+        UnloadFont(fonts[kind]);
+        fonts[kind] = (Font){0};
+    }
+    from_file = 0;
+}
+
 int text_height(int kind) { return from_file ? FILE_HEIGHTS[kind] : BUILTIN_HEIGHTS[kind]; }
 
 int text_width(int kind, const char *text) {

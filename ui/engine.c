@@ -122,6 +122,17 @@ void engine_start_gpu(void) {
     else snprintf(gpu_note, sizeof(gpu_note), "GPU %s: %s", gpu_classifier ? "classifier only" : "off", llm_error());
 }
 
+void engine_unload(void) {
+    gxm_unload_model(&model);
+    gxm_shutdown();
+    llm_free_tokenizer(&tokenizer);
+    llm_free_model(&model);
+    gpu_classifier = gpu_layers = 0;
+    folder[0] = '\0';
+    model_note[0] = gpu_stats[0] = '\0';
+    snprintf(gpu_note, sizeof(gpu_note), "GPU off");
+}
+
 // The sums the console app's bench prints as its selftest (run_bench in source/main.c), in its words.
 const char *engine_selftest(void) {
     static char line[128];
