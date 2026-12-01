@@ -15,9 +15,11 @@
 // Expects SD:/llama/model.bin and SD:/llama/tokenizer.bin (made by
 // tools/export_wii.py). USB storage works too. If SD:/llama/bench.txt exists,
 // it runs every engine on the same greedy story, prints a comparison, and
-// writes it to SD:/llama/bench_out.txt (see run_bench). If SD:/llama/autoplay.txt
-// exists, it tells one story at boot without waiting for the Wii Remote (see
-// read_autoplay).
+// writes it to SD:/llama/bench_out.txt (see run_bench). Started over the network
+// with arguments (wiiload), it takes those as bench.txt's lines, and a line
+// "report HOST PORT" sends the comparison there (see load_options). If
+// SD:/llama/autoplay.txt exists, it tells one story at boot without waiting for
+// the Wii Remote (see read_autoplay).
 
 #include <ctype.h>
 #include <stdarg.h>
@@ -35,6 +37,7 @@
 #include "gx_matmul.h"
 #include "gx_probe.h"
 #include "llm.h"
+#include "report.h"
 
 static void *xfb = NULL;
 static GXRModeObj *rmode = NULL;
@@ -77,11 +80,13 @@ static int engine_ok(int i) {
     return 1;
 }
 
-static void apply_engine(LlmModel *m, int i) {
-    m->mode = ENGINES[i].mode;
-    m->rescore_k = ENGINES[i].rescore_k;
-    gxm_set_mode(ENGINES[i].out_mode, ENGINES[i].headroom);
+static void apply(LlmModel *m, const Engine *e) {
+    m->mode = e->mode;
+    m->rescore_k = e->rescore_k;
+    gxm_set_mode(e->out_mode, e->headroom);
 }
+
+static void apply_engine(LlmModel *m, int i) { apply(m, &ENGINES[i]); }
 
 // ----------------------------------------------------------------------------
 // video + console
@@ -260,17 +265,60 @@ static void wait_for_home(void) {
     exit(0);
 }
 
-// "model NAME" in bench.txt: the bench runs on a second model, the one in <root>/llama/NAME/, and leaves
-// /llama/model.bin alone. NAME is up to 24 letters, digits, '-' and '_'. g_model_folder is "NAME/" then.
-static char g_model_folder[26];
+// The bench's options: the lines of <root>/llama/bench.txt. When the app was started over the network with
+// arguments (wiiload hands them on, the app's file name first), those are the lines instead, one each, and
+// the file is not looked at: a bench then needs no trip of the SD card. g_options holds the lines, each
+// ended by '\n'. g_bench says that a bench was asked for: by arguments, or by a bench.txt, even an empty one.
+static char g_options[1024];
+static int g_options_from_args, g_bench;
 
-static void read_model_folder(const char *root) {
-    char path[64], line[64];
-    g_model_folder[0] = '\0';
+static void options_from_args(int argc, char **argv) {
+    size_t n = 0;
+    for (int i = 1; i < argc && argv[i]; i++) {
+        size_t len = strlen(argv[i]);
+        if (n + len + 2 > sizeof(g_options)) break;
+        memcpy(g_options + n, argv[i], len);
+        n += len;
+        g_options[n++] = '\n';
+    }
+    g_options[n] = '\0';
+    g_options_from_args = g_bench = n > 0;
+}
+
+static void load_options(const char *root) {
+    if (g_options_from_args) return;
+    char path[64];
+    g_options[0] = '\0';
+    g_bench = 0;
     snprintf(path, sizeof(path), "%s/llama/bench.txt", root);
     FILE *f = fopen(path, "r");
     if (!f) return;
-    while (fgets(line, sizeof(line), f)) {
+    size_t n = fread(g_options, 1, sizeof(g_options) - 2, f);
+    fclose(f);
+    if (n && g_options[n - 1] != '\n') g_options[n++] = '\n';
+    g_options[n] = '\0';
+    g_bench = 1;
+}
+
+// The options line by line: copies the next one into `line` and returns where to go on, NULL after the last.
+//     for (const char *at = g_options; (at = next_option(at, line, sizeof(line)));) ...
+static const char *next_option(const char *at, char *line, size_t size) {
+    if (!*at) return NULL;
+    size_t n = 0;
+    for (; *at && *at != '\n'; at++)
+        if (n + 1 < size && *at != '\r') line[n++] = *at;
+    line[n] = '\0';
+    return *at ? at + 1 : at;
+}
+
+// "model NAME" among the options: the bench runs on a second model, the one in <root>/llama/NAME/, and leaves
+// /llama/model.bin alone. NAME is up to 24 letters, digits, '-' and '_'. g_model_folder is "NAME/" then.
+static char g_model_folder[26];
+
+static void read_model_folder(void) {
+    char line[64];
+    g_model_folder[0] = '\0';
+    for (const char *at = g_options; (at = next_option(at, line, sizeof(line)));) {
         if (strncmp(line, "model ", 6) != 0) continue;
         int n = 0;
         for (const char *c = line + 6; n < 24 && (isalnum((unsigned char)*c) || *c == '-' || *c == '_'); c++)
@@ -278,12 +326,12 @@ static void read_model_folder(const char *root) {
         if (n) g_model_folder[n++] = '/';
         g_model_folder[n] = '\0';
     }
-    fclose(f);
 }
 
 static int try_load(LlmModel *m, LlmTokenizer *t, const char *root) {
     char model_path[64], tok_path[64];
-    read_model_folder(root);
+    load_options(root);
+    read_model_folder();
     snprintf(model_path, sizeof(model_path), "%s/llama/%smodel.bin", root, g_model_folder);
     snprintf(tok_path, sizeof(tok_path), "%s/llama/%stokenizer.bin", root, g_model_folder);
     FILE *probe = fopen(model_path, "rb");
@@ -341,6 +389,13 @@ static void draw_menu(const LlmModel *m, int prompt_idx, float temp, int engine)
 
 static FILE *g_bench_file;
 
+// "report HOST PORT" among the options: the bench's text also goes to tools/wii_receive.py listening there,
+// as bench_out.txt, and the app then leaves by itself. g_kept is that text.
+static char g_report_host[16];
+static int g_report_port;
+static char g_kept[32 * 1024];
+static size_t g_kept_len;
+
 static void report(const char *fmt, ...) {
     char buf[1024];
     va_list ap;
@@ -349,6 +404,11 @@ static void report(const char *fmt, ...) {
     va_end(ap);
     fputs(buf, stdout);
     SYS_Report("%s", buf);
+    size_t len = strlen(buf);
+    if (g_kept_len + len < sizeof(g_kept)) {
+        memcpy(g_kept + g_kept_len, buf, len);
+        g_kept_len += len;
+    }
     if (g_bench_file) { // synced line by line, so a crash or hang still leaves the log on the card
         fputs(buf, g_bench_file);
         fflush(g_bench_file);
@@ -412,6 +472,29 @@ static int out_mode_benched(int out_mode, int skip) {
     return 0;
 }
 
+// One run of the bench: the story from PROMPTS[0], greedy or sampled at `temp`, with the engine that is set.
+static int bench_run(LlmModel *m, LlmTokenizer *t, const char *name, float temp, int steps) {
+    LlmSampler s;
+    gxm_reset_stats();
+    memset(&g_prof, 0, sizeof(g_prof));
+    g_prof.now = prof_ticks;
+    m->prof = &g_prof;
+    g_story_len = 0;
+    g_story[0] = '\0';
+    if (llm_init_sampler(&s, m->c.vocab_size, temp, 0.9f, 1)) return -1;
+    unsigned long ms = 0;
+    unsigned long t0 = clock_ms();
+    int pos = llm_generate(m, t, &s, PROMPTS[0], steps, bench_token, NULL, clock_ms, &ms);
+    unsigned long total = clock_ms() - t0;
+    llm_free_sampler(&s);
+    report("\n[%s] %d tokens, %lu ms total, %.2f tok/s after the first token\n", name, pos, total,
+           pos > 1 && ms > 0 ? (pos - 1) * 1000.0 / ms : 0.0);
+    print_gpu_stats(report);
+    print_profile(ms);
+    report("  %s\n", g_story);
+    return 0;
+}
+
 static void run_bench(LlmModel *m, LlmTokenizer *t, const char *root) {
     char path[64];
     int steps = 64, poweroff = 0;
@@ -419,19 +502,19 @@ static void run_bench(LlmModel *m, LlmTokenizer *t, const char *root) {
     float temp = 0.0f; // "temp X": after the greedy runs, every engine again sampling at X (top-p 0.9, seed 1)
     int l2 = 0; // "l2enhance": main() leaves the L2 cache as libogc set it up, and all of those runs come twice,
                 // without and then with libogc's L2Enhance()
-    snprintf(path, sizeof(path), "%s/llama/bench.txt", root);
-    FILE *f = fopen(path, "r");
-    if (f) {
-        char line[64];
-        while (fgets(line, sizeof(line), f)) {
-            int n;
-            if (strncmp(line, "poweroff", 8) == 0) poweroff = 1;
-            if (strncmp(line, "steps ", 6) == 0) steps = atoi(line + 6);
-            if (sscanf(line, "skip %d", &n) == 1 && n >= 0 && n < N_ENGINES) skip |= 1 << n;
-            if (sscanf(line, "temp %f", &temp) == 1 && (temp < 0.0f || temp > 1.5f)) temp = 0.0f;
-            if (strncmp(line, "l2enhance", 9) == 0) l2 = 1;
+    char line[64];
+    for (const char *at = g_options; (at = next_option(at, line, sizeof(line)));) {
+        int n;
+        if (strncmp(line, "poweroff", 8) == 0) poweroff = 1;
+        if (strncmp(line, "steps ", 6) == 0) steps = atoi(line + 6);
+        if (sscanf(line, "skip %d", &n) == 1 && n >= 0 && n < N_ENGINES) skip |= 1 << n;
+        if (sscanf(line, "temp %f", &temp) == 1 && (temp < 0.0f || temp > 1.5f)) temp = 0.0f;
+        if (strncmp(line, "l2enhance", 9) == 0) l2 = 1;
+        char host[16];
+        if (sscanf(line, "report %15s %d", host, &n) == 2 && n > 0 && n < 65536) {
+            strcpy(g_report_host, host);
+            g_report_port = n;
         }
-        fclose(f);
     }
     snprintf(path, sizeof(path), "%s/llama/bench_out.txt", root);
     g_bench_file = fopen(path, "w");
@@ -468,7 +551,7 @@ static void run_bench(LlmModel *m, LlmTokenizer *t, const char *root) {
     int ps_total, ps_bad = llm_check_paired_singles(m, &ps_total);
     if (ps_total) report("paired singles: %d of %d int8 matmul and attention outputs differ from the scalar loops\n", ps_bad, ps_total);
 
-    LlmSampler s;
+    char name[96];
     int runs = N_ENGINES * (temp > 0.0f ? 2 : 1);
     for (int run = 0; run < runs * (l2 ? 2 : 1); run++) {
         // The same runs again in the same boot, so nothing differs but the L2 cache's settings (see main).
@@ -477,32 +560,23 @@ static void run_bench(LlmModel *m, LlmTokenizer *t, const char *root) {
         float tp = run % runs < N_ENGINES ? 0.0f : temp;
         if (!engine_ok(e) || (skip >> e & 1)) continue;
         apply_engine(m, e);
-        gxm_reset_stats();
-        memset(&g_prof, 0, sizeof(g_prof));
-        g_prof.now = prof_ticks;
-        m->prof = &g_prof;
-        g_story_len = 0;
-        g_story[0] = '\0';
-        if (llm_init_sampler(&s, m->c.vocab_size, tp, 0.9f, 1)) break;
-        unsigned long ms = 0;
-        unsigned long t0 = clock_ms();
-        int pos = llm_generate(m, t, &s, PROMPTS[0], steps, bench_token, NULL, clock_ms, &ms);
-        unsigned long total = clock_ms() - t0;
-        llm_free_sampler(&s);
-        char name[96];
         int n = snprintf(name, sizeof(name), tp > 0.0f ? "%s, temperature %.1f" : "%s", ENGINES[e].name, tp);
         if (run >= runs) snprintf(name + n, sizeof(name) - n, ", L2Enhance on");
-        report("\n[%s] %d tokens, %lu ms total, %.2f tok/s after the first token\n", name, pos, total,
-               pos > 1 && ms > 0 ? (pos - 1) * 1000.0 / ms : 0.0);
-        print_gpu_stats(report);
-        print_profile(ms);
-        report("  %s\n", g_story);
+        if (bench_run(m, t, name, tp, steps)) break;
     }
     m->prof = NULL;
     report("\ndone\n");
     if (g_bench_file) fclose(g_bench_file);
     g_bench_file = NULL;
+    if (g_report_port) { // after the last timed run: bringing the network up takes seconds
+        say("\n  Sending this to %s:%d...\n", g_report_host, g_report_port);
+        if (report_open(g_report_host, g_report_port, "iiama2") == 0 &&
+            report_file("bench_out.txt", g_kept, g_kept_len) == 0)
+            report_close();
+        say("  %s\n", report_note());
+    }
     if (poweroff) SYS_ResetSystem(SYS_POWEROFF, 0, 0); // ends a headless Dolphin run
+    if (g_report_port) exit(0); // back to the loader, which can take the next build
     wait_for_home();
 }
 
@@ -515,18 +589,12 @@ static int file_exists(const char *root, const char *name) {
     return f != NULL;
 }
 
-static int bench_requested(const char *root) { return file_exists(root, "bench.txt"); }
-
-// Whether bench.txt has a line that starts with `word`.
-static int bench_asks_for(const char *root, const char *word) {
-    char path[64], line[64];
+// Whether the bench's options have a line that starts with `word`.
+static int bench_asks_for(const char *word) {
+    char line[64];
     int found = 0;
-    snprintf(path, sizeof(path), "%s/llama/bench.txt", root);
-    FILE *f = fopen(path, "r");
-    if (!f) return 0;
-    while (fgets(line, sizeof(line), f))
+    for (const char *at = g_options; (at = next_option(at, line, sizeof(line)));)
         if (strncmp(line, word, strlen(word)) == 0) found = 1;
-    fclose(f);
     return found;
 }
 
@@ -554,7 +622,7 @@ static void run_probe(LlmModel *m, const char *root) {
     report("\nprobe done\n");
     if (g_bench_file) fclose(g_bench_file);
     g_bench_file = NULL;
-    if (bench_requested(root)) return; // the bench runs next
+    if (g_bench) return; // the bench runs next
     if (poweroff) SYS_ResetSystem(SYS_POWEROFF, 0, 0);
     wait_for_home();
 }
@@ -578,8 +646,10 @@ static int read_autoplay(const char *root, int *engine, int *prompt_idx, float *
     return 1;
 }
 
+extern void __exception_setreload(int seconds); // libogc: after a crash, back to the loader after that long
+
 int main(int argc, char **argv) {
-    (void)argc; (void)argv;
+    options_from_args(argc, argv);
     init_video();
     clear_screen();
     printf("\n  iiama2.c: a tiny language model on a 2006 game console\n\n");
@@ -604,9 +674,12 @@ int main(int argc, char **argv) {
     // The L2 cache's extra features: 64-byte fetches, a second castout buffer, a second miss under way.
     // libogc leaves them off. On a real Wii they are worth 19% to the CPU engine and 5.5% to GPU fast, in
     // the loops that stream memory. A bench with "l2enhance" measures both ways and makes this call itself.
-    if (!bench_asks_for(root, "l2enhance")) L2Enhance();
+    if (!bench_asks_for("l2enhance")) L2Enhance();
+    // A run that reports over the network may have nobody at the console: a crash then shows its screen for
+    // 20 seconds and returns to the loader, where the next build can be sent.
+    if (bench_asks_for("report ")) __exception_setreload(20);
     if (file_exists(root, "probe.txt")) run_probe(&model, root);
-    if (bench_requested(root)) run_bench(&model, &tok, root);
+    if (g_bench) run_bench(&model, &tok, root);
 
     int prompt_idx = 0, engine = 0;
     float temp = 0.8f;
