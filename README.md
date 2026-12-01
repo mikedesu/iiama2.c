@@ -222,6 +222,23 @@ The output layer is the biggest piece: 4.3 ms of GPU time where the TEV alone wo
 
 `tools/cost_model.py` is fitted to the RGB565 round and reproduces every engine in it and the round before within 2.5%. Fitted to the first run, it predicted blending's speedups within 4% before the code was written. It then missed GPU fast by 17% (51 vs 43.5 tok/s), on the readback's cache misses and about 2.6 µs of GPU time per draw it couldn't explain, and by 3% the round after (51 vs 49.4), by reading the float KV cache at main-memory speed when at these positions it mostly sits in the L2 cache. Its prediction for stacking (52) was the wrong direction entirely: it charged GPU time per draw, when what matters is the shape of each draw's region. It doesn't model paired singles or region shapes yet.
 
+### A cheaper token, with the same output
+
+Four changes made GPU fast's token cheaper without changing a bit of what it computes. The activations' quantization for the GPU, SiLU, softmax and the quantization of this position's keys and values run two floats at a time in paired singles. The output layer's best rows are recomputed two at a time. And matrices that multiply the same activations (wq, wk and wv, and w1 and w3) go to the GPU as one run, so it draws the next one while the CPU still adds the last passes of the one before up. The bench checks the paired-single loops against the plain C ones before it runs, and its selftest sums and stories stayed what they were.
+
+Measured on a real Wii with a model of stories15M's layers and a vocabulary of 4,096 tokens (7.2M parameters), the bench's 64 tokens:
+
+| Engine | tok/s greedy, before | after | at temperature 0.8, before | after |
+|---|---|---|---|---|
+| CPU | 31.13 | 31.56 | 30.67 | 31.27 |
+| split | 35.08 | 35.84 | 34.48 | 35.31 |
+| GPU, fast | 105.35 | 119.32 | 99.68 | 113.72 |
+| GPU, exact | 31.08 | 31.58 | 30.60 | 31.16 |
+
+What limits GPU fast after that is the GPU. The bench's `gputime` line measures what its time for a layer matrix's passes is made of: about 0.7 ns a weight, whatever the CPU does meanwhile. With that model the layers' draws take 4.3 ms of a token's 8.4.
+
+One more thing was tried and stays in the bench only (`sum N` among its lines): adding a layer matrix's passes up in the framebuffer, as the output layer's are, so that the CPU reads a few bytes per row and not one per pass. It matches the simulator bit for bit and is 3 to 6% faster than GPU fast: the readback goes away, and waiting for the GPU takes its place. It is coarser too, so no menu has it.
+
 ### What the probes measured
 
 `probe.txt` also times things that only the hardware can answer:
@@ -259,6 +276,23 @@ uv run tools/tev_sim/check_probe.py models/stories15M.bin probe.bin
 ```
 
 That's how the difference below was found. If you run it on a Wii U in Wii mode, an issue with your `bench_out.txt` and probe results would be interesting.
+
+### A bench with no trip of the SD card
+
+The Homebrew Channel takes a build over the network, from devkitPro's `wiiload`, and what follows the file's name there reaches the app as its arguments. The app takes them as the lines of `bench.txt`, one line an argument, and runs its bench as if that file were on the card. Three things make a run of it need nobody at the console:
+
+- `report HOST PORT` among the lines: when the bench is through, the app sends `bench_out.txt` to `tools/wii_receive.py` listening on that computer, and returns to the Homebrew Channel, which takes the next build.
+- `fetch HOST PORT`, with `model NAME`: before it loads the model, the app gets `model.bin` and `tokenizer.bin` from `tools/wii_send.py` on that computer and writes them to `SD:/llama/NAME/`. A file that is there with the same bytes is not sent again. One that is there with other bytes stays, and the run ends: nothing on the card is overwritten.
+- With a `report` line the app asks libogc to return to the Homebrew Channel 20 seconds after a crash, where the next build can be sent. That has not happened yet, so it is untried.
+
+```sh
+tools/wii_receive.py --port 4300 results/ &
+tools/wii_send.py --port 4302 small/model.bin small/tokenizer.bin &
+WIILOAD=tcp:<the Wii's address> wiiload iiama2.dol iiama2.dol 'model small' 'temp 0.8' \
+    'fetch <this computer's address> 4302' 'report <this computer's address> 4300'
+```
+
+`wiiload` hands the app the file's name as its first argument only when there are no others, so the name is there twice. The Homebrew Channel takes a build while it shows its list of apps, and its HOME menu says the Wii's address. `source/report.h` has what goes over the two connections.
 
 ## Memory budget
 
@@ -341,6 +375,7 @@ Note that the default build sums each matmul row with 4 accumulators for speed, 
 | `source/gx_probe.c` | Hardware probes for the GPU path (`probe.txt`). |
 | `source/dsp_probe.c`, `dsp_probe.ds` | The audio DSP probe and its microcode (built with `gcdsptool`). |
 | `source/main.c` | The Wii app: SD loading with a progress bar, prompt menu, engine switch, word-wrapped output, tok/s, bench mode, autoplay, screenshots. |
+| `source/report.c`, `report.h` | The bench's result to a computer over the network, and a model from there, for runs with no trip of the SD card. |
 | `Makefile` | devkitPPC build (stock devkitPro Wii template + libfat). |
 | `ui/` | The raylib screen, a second app: the screens (`main.c`), the handover between raylib and the GPU engine (`handover.c`), the text in the built-in font or one from the card (`text.c`), the pictures for a portrait panel (`portrait.c`), the story's word wrap (`story.c`) with a host test (`tests/`). |
 | `host/` | Desktop build of the same engine, for testing exported files on your PC or under `qemu-ppc`. |
@@ -349,6 +384,7 @@ Note that the default build sums each matmul row with 4 accumulators for speed, 
 | `tools/tev_sim/` | Bit-exact numpy simulator of the TEV math, the accuracy evaluation, and the bench and probe checkers. |
 | `tools/cost_model.py` | Costs each engine on a real Wii, fitted to one. |
 | `tools/dolphin_bench.sh` | Runs the bench mode headless in Dolphin. |
+| `tools/wii_receive.py`, `wii_send.py` | The computer's side of those runs: one takes what the app sends back, the other sends it a model. |
 | `tools/pad_dol.py` | Pads DOL sections so newer Dolphin will boot them. |
 | `docs/` | The photo, the Dolphin screenshot and the raylib screen's two. |
 
