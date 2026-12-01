@@ -1043,6 +1043,10 @@ float *llm_forward(LlmModel *m, int token, int pos) {
 
         if (m->mode == LLM_MODE_GPU && w->gpu_qkv) { // stacked (int8 only): writes q, then k and v right after it
             m->gpu_matmul(w->gpu_qkv, m->q, m->xb);
+        } else if (m->mode == LLM_MODE_GPU && m->gpu_matmul_group && w->wq.gpu && w->wk.gpu && w->wv.gpu) {
+            void *const gpus[3] = {w->wq.gpu, w->wk.gpu, w->wv.gpu}; // the same x: one run of draws for the three
+            float *const outs[3] = {m->q, k, v};
+            m->gpu_matmul_group(3, gpus, outs, m->xb);
         } else {
             matmul(m, m->q, m->xb, &w->wq, dim, dim);
             matmul(m, k, m->xb, &w->wk, dim, kv_dim);
@@ -1153,6 +1157,10 @@ float *llm_forward(LlmModel *m, int token, int pos) {
         prof_lap(pf, LLM_PROF_RMSNORM);
         if (m->mode == LLM_MODE_GPU && w->gpu_w13) { // stacked: writes hb, then hb2 right after it
             m->gpu_matmul(w->gpu_w13, m->hb, m->xb);
+        } else if (m->mode == LLM_MODE_GPU && m->gpu_matmul_group && w->w1.gpu && w->w3.gpu) {
+            void *const gpus[2] = {w->w1.gpu, w->w3.gpu};
+            float *const outs[2] = {m->hb, m->hb2};
+            m->gpu_matmul_group(2, gpus, outs, m->xb);
         } else {
             matmul(m, m->hb, m->xb, &w->w1, dim, hidden_dim);
             matmul(m, m->hb2, m->xb, &w->w3, dim, hidden_dim);

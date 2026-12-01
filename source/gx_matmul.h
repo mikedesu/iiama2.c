@@ -49,6 +49,10 @@ void gxm_free(void *gpu);
 int gxm_upload_model(LlmModel *m, int layers, size_t *bytes);
 
 void gxm_matmul(void *gpu, float *xout, const float *x); // an LlmGpuMatmulFn
+// An LlmGpuMatmulGroupFn: matrices with the same columns times the same x. In GPU fast their passes go to the
+// GPU as one run, so it draws the next matrix while the CPU still adds the last passes of the one before up.
+// Every matrix gets the sums it gets alone.
+void gxm_matmul_group(int n, void *const *gpu, float *const *xout, const float *x);
 
 // Bit-exactness check against tools/tev_sim: FNV-1a over every pass's integer sum
 // (row-major, int16 little-endian) for input x, for the first `rows` rows: all of them, or a stack's

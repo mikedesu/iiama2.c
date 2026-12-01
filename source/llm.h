@@ -29,6 +29,8 @@
 
 // xout = W @ x for a matrix uploaded to the GPU (LlmMatrix.gpu).
 typedef void (*LlmGpuMatmulFn)(void *gpu, float *xout, const float *x);
+// n matrices times the same x, one after the other: xout[i] = gpu[i] @ x. Whoever runs them may overlap them.
+typedef void (*LlmGpuMatmulGroupFn)(int n, void *const *gpu, float *const *xout, const float *x);
 
 // Where a token's time goes, for the bench (LlmModel.prof). The weight matmuls are timed as whole calls,
 // wherever they run; everything else is CPU work between them.
@@ -105,6 +107,7 @@ typedef struct {
     int mode;                  // LLM_MODE_*
     int rescore_k;             // when the classifier runs on the GPU, recompute its top K logits exactly on the CPU
     LlmGpuMatmulFn gpu_matmul; // set by whoever uploaded the matrices
+    LlmGpuMatmulGroupFn gpu_matmul_group; // optional: for wq, wk, wv and for w1, w3, which share their x
     int topk[LLM_MAX_RESCORE];
     LlmProfile *prof;          // optional: where each token's time goes (NULL = off)
 } LlmModel;

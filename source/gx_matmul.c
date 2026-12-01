@@ -417,6 +417,7 @@ int gxm_upload_model(LlmModel *m, int layers, size_t *bytes) {
     LlmConfig *c = &m->c;
     int dim = c->dim, hid = c->hidden_dim, kv = c->dim * c->n_kv_heads / c->n_heads;
     m->gpu_matmul = gxm_matmul;
+    m->gpu_matmul_group = gxm_matmul_group;
     int rc = 0;
     Stack cls = {1, {c->vocab_size}, {&m->cls}};
     if (!m->cls.gpu && !(m->cls.gpu = upload(m, &cls, dim, SCALES_BLEND))) rc = -1;
@@ -929,6 +930,63 @@ static void run_rows(GxMat *g, float *xout, const float *x) {
     g_stats.matmuls++;
 }
 
+// run_rows for several matrices that multiply the same x and have the same columns (wq, wk, wv, or w1, w3):
+// their chunks go out as one run. After a matrix's last chunk is issued, the next matrix's first one follows
+// at once, so the GPU draws it while the CPU adds that last chunk up. One matrix at a time, the GPU had
+// nothing to do then, and the CPU nothing while the next matrix's first chunk was drawn: on a Wii the CPU
+// waited 0.9 ms of a token that way. Each matrix gets its passes and sums exactly as from run_rows.
+#define GROUP_MAX 3
+
+static void run_rows_group(GxMat *const *gs, float *const *xouts, int n, const float *x) {
+    int first[GROUP_MAX + 1], chunk[GROUP_MAX], stride[GROUP_MAX], passes = gs[0]->cols / 16, total = 0;
+    size_t most = 0;
+    for (int i = 0; i < n; i++) {
+        stride[i] = gs[i]->pw * gs[i]->ph * 4;
+        chunk[i] = CHUNK < EFB_H / gs[i]->ph ? CHUNK : EFB_H / gs[i]->ph;
+        first[i] = total;
+        total += (passes + chunk[i] - 1) / chunk[i];
+        if ((size_t)chunk[i] * stride[i] > most) most = (size_t)chunk[i] * stride[i];
+    }
+    first[n] = total;
+    uint8_t *base = copy_buf(2 * most), *buf[2] = {base, base + most};
+    uint16_t tok[2] = {0, 0};
+    load_layout(GXM_CLAMP8);
+    GX_SetNumTevStages(16);
+
+    for (int c = 0, mi = 0, mj = 0; c <= total; c++) { // chunk c is matrix mi's, chunk c - 1 matrix mj's
+        uint64_t ta = gettime();
+        if (c < total) {
+            while (c >= first[mi + 1]) mi++;
+            int p0 = (c - first[mi]) * chunk[mi], np = passes - p0 < chunk[mi] ? passes - p0 : chunk[mi];
+            issue_chunk(gs[mi], x, p0, np, c & 1, buf[c & 1]);
+            tok[c & 1] = put_token();
+            g_stats.draws += np;
+        }
+        uint64_t tb = gettime(), tc = tb;
+        if (c > 0) { // the chunk before, while the GPU works on this one
+            while (c - 1 >= first[mj + 1]) mj++;
+            GxMat *g = gs[mj];
+            int p0 = (c - 1 - first[mj]) * chunk[mj], np = passes - p0 < chunk[mj] ? passes - p0 : chunk[mj];
+            uint8_t *b = buf[(c - 1) & 1];
+            wait_token(tok[(c - 1) & 1]);
+            tc = gettime();
+            if (p0 == 0) memset(g_acc, 0, 3 * g->npx * sizeof(float)); // this matrix's first chunk
+            DCInvalidateRange(b, stride[mj] * np);
+            sum_chunk(g, b, p0, np, passes, stride[mj]);
+            g_last_copy = b;
+            g_last_cw = g->pw;
+            g_last_ch = np * g->ph;
+            if (p0 + np == passes && xouts[mj]) // and its last
+                for (int r = 0; r < g->rows; r++) xouts[mj][r] = g->srow[r] * g_acc[r];
+        }
+        uint64_t td = gettime();
+        g_stats.draw_ticks += tb - ta;
+        g_stats.wait_ticks += tc - tb;
+        g_stats.reduce_ticks += td - tc;
+    }
+    g_stats.matmuls += n;
+}
+
 // GXM_SUM: a layer matrix's passes added up in the framebuffer, the way run_blend does it for the output
 // layer, on clamp8's per-row textures in their 4-pixel-wide regions. The passes go in `groups` runs, each
 // into its own pixels and with its own activation scale: group i draws at x = i * pw, pass after pass over
@@ -1094,6 +1152,22 @@ static void run(GxMat *g, float *xout, const float *x) {
 }
 
 void gxm_matmul(void *gpu, float *xout, const float *x) { run((GxMat *)gpu, xout, x); }
+
+void gxm_matmul_group(int n, void *const *gpu, float *const *xout, const float *x) {
+    GxMat *rows[GROUP_MAX];
+    int together = g_mode == GXM_CLAMP8 && n >= 2 && n <= GROUP_MAX && !g_partials;
+    for (int i = 0; i < n && together; i++) {
+        GxMat *g = (GxMat *)gpu[i];
+        rows[i] = g->per_row;
+        if (g->kind != SCALES_GROUP || !g->per_row || g->cols != ((GxMat *)gpu[0])->cols) together = 0;
+    }
+    if (together) {
+        if (!g_state_set) set_state();
+        run_rows_group(rows, xout, n, x);
+        return;
+    }
+    for (int i = 0; i < n; i++) run((GxMat *)gpu[i], xout[i], x);
+}
 
 uint32_t gxm_partials_hash(void *gpu, const float *x, int rows) {
     GxMat *g = (GxMat *)gpu;
