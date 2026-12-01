@@ -613,6 +613,10 @@ static void run_bench(LlmModel *m, LlmTokenizer *t, const char *root) {
     report("selftest exp: fn %08lx\n", (unsigned long)llm_check_exp());
     int ps_total, ps_bad = llm_check_paired_singles(m, &ps_total);
     if (ps_total) report("paired singles: %d of %d int8 matmul and attention outputs differ from the scalar loops\n", ps_bad, ps_total);
+    if (g_gpu_cls) {
+        int q_total, q_bad = gxm_check_quantize(&q_total);
+        report("paired singles: %d of %d quantized activation vectors differ from the scalar loop\n", q_bad, q_total);
+    }
 
     char name[96];
     int runs = N_ENGINES * (temp > 0.0f ? 2 : 1);

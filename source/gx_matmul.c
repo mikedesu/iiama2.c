@@ -444,8 +444,9 @@ int gxm_upload_model(LlmModel *m, int layers, size_t *bytes) {
 // Activation quantization for n columns with one scale. Must match quantize_x in gxmatmul.py exactly:
 // one division per call, and rounding to nearest-even by adding and subtracting 1.5 * 2^23 (exact for
 // 0 <= t < 2^22) instead of calling rintf, all in separately rounded float operations.
+// This is the plain C of it, which quantize() below has to give bit for bit (gxm_check_quantize).
 __attribute__((optimize("fp-contract=off")))
-static void quantize(const float *x, int n, float headroom, uint8_t *kb, uint8_t *neg, float *xscale) {
+static void quantize_ref(const float *x, int n, float headroom, uint8_t *kb, uint8_t *neg, float *xscale) {
     float xmax = 0.0f;
     for (int k = 0; k < n; k++)
         if (fabsf(x[k]) > xmax) xmax = fabsf(x[k]);
@@ -461,6 +462,121 @@ static void quantize(const float *x, int n, float headroom, uint8_t *kb, uint8_t
         neg[k] = v < 0.0f;
     }
     *xscale = xmax / headroom;
+}
+
+// The largest |x| of 2 * pairs floats, two at a time. max(a, m) is ps_sel on a - m.
+static inline float max_abs_pairs(const float *x, int pairs) {
+    float out[2];
+    double v, d, m;
+    int off = 0;
+    __asm__ volatile("ps_sub %[m], %[m], %[m]\n\t"
+                     "mtctr %[pairs]\n"
+                     "1:\n\t"
+                     "psq_lx %[v], %[x], %[off], 0, 0\n\t"
+                     "addi %[off], %[off], 8\n\t"
+                     "ps_abs %[v], %[v]\n\t"
+                     "ps_sub %[d], %[v], %[m]\n\t"
+                     "ps_sel %[m], %[d], %[v], %[m]\n\t"
+                     "bdnz 1b\n\t"
+                     "stfs %[m], 0(%[out])\n\t"
+                     "ps_merge11 %[m], %[m], %[m]\n\t"
+                     "stfs %[m], 4(%[out])\n\t"
+                     : [v] "=&f"(v), [d] "=&f"(d), [m] "=&f"(m), [off] "+r"(off)
+                     : [x] "b"(x), [pairs] "r"(pairs), [out] "b"(out)
+                     : "ctr", "memory");
+    return out[0] > out[1] ? out[0] : out[1];
+}
+
+// quantize_ref's second loop for 2 * pairs floats, two at a time, with every float operation the same one:
+// t = |x| * inv and r = (t + 1.5 * 2^23) - 1.5 * 2^23, each rounded to a float. Then with r at most 256, the
+// byte is min(r, 127) below t = 128 and max(r - 1, 128) from there on, which is what the C's three ifs come
+// to. ps_sel(a, c, b) is a >= 0 ? c : b. psq_stx writes the two results as bytes: GQR6 says u8, and they are
+// whole numbers within 0..255 by then.
+static inline void quantize_pairs(const float *x, int pairs, float inv, uint8_t *kb) {
+    static const float K[5] = {12582912.0f, 256.0f, 127.0f, 128.0f, 1.0f};
+    double v, t, r, d, lo, hi, vinv, magic, k256, k127, k128, k1;
+    int off = 0, koff = 0;
+    __asm__ volatile("lfs %[magic], 0(%[K])\n\t"
+                     "lfs %[k256], 4(%[K])\n\t"
+                     "lfs %[k127], 8(%[K])\n\t"
+                     "lfs %[k128], 12(%[K])\n\t"
+                     "lfs %[k1], 16(%[K])\n\t"
+                     "ps_merge00 %[magic], %[magic], %[magic]\n\t"
+                     "ps_merge00 %[k256], %[k256], %[k256]\n\t"
+                     "ps_merge00 %[k127], %[k127], %[k127]\n\t"
+                     "ps_merge00 %[k128], %[k128], %[k128]\n\t"
+                     "ps_merge00 %[k1], %[k1], %[k1]\n\t"
+                     "ps_merge00 %[vinv], %[inv], %[inv]\n\t"
+                     "mtctr %[pairs]\n"
+                     "1:\n\t"
+                     "psq_lx %[v], %[x], %[off], 0, 0\n\t"
+                     "addi %[off], %[off], 8\n\t"
+                     "ps_abs %[v], %[v]\n\t"
+                     "ps_mul %[t], %[v], %[vinv]\n\t"
+                     "ps_add %[r], %[t], %[magic]\n\t"
+                     "ps_sub %[r], %[r], %[magic]\n\t"
+                     "ps_sub %[d], %[r], %[k256]\n\t"
+                     "ps_sel %[r], %[d], %[k256], %[r]\n\t" // r = min(r, 256)
+                     "ps_sub %[d], %[r], %[k127]\n\t"
+                     "ps_sel %[lo], %[d], %[k127], %[r]\n\t" // lo = min(r, 127)
+                     "ps_sub %[hi], %[r], %[k1]\n\t"
+                     "ps_sub %[d], %[hi], %[k128]\n\t"
+                     "ps_sel %[hi], %[d], %[hi], %[k128]\n\t" // hi = max(r - 1, 128)
+                     "ps_sub %[d], %[t], %[k128]\n\t"
+                     "ps_sel %[r], %[d], %[hi], %[lo]\n\t" // t >= 128 ? hi : lo
+                     "psq_stx %[r], %[kb], %[koff], 0, 6\n\t"
+                     "addi %[koff], %[koff], 2\n\t"
+                     "bdnz 1b\n\t"
+                     : [v] "=&f"(v), [t] "=&f"(t), [r] "=&f"(r), [d] "=&f"(d), [lo] "=&f"(lo), [hi] "=&f"(hi),
+                       [vinv] "=&f"(vinv), [magic] "=&f"(magic), [k256] "=&f"(k256), [k127] "=&f"(k127),
+                       [k128] "=&f"(k128), [k1] "=&f"(k1), [off] "+r"(off), [koff] "+r"(koff)
+                     : [x] "b"(x), [kb] "b"(kb), [pairs] "r"(pairs), [inv] "f"(inv), [K] "b"(K)
+                     : "ctr", "memory");
+}
+
+// quantize_ref in paired singles: 0.9 ms of a GPU-fast token went into the C (45 cycles a value on a Wii).
+// n is even: the passes are 16 columns. GQR6 is set here, right before the loop that needs it (see the
+// README on libogc 3.2.1 and the paired-single registers).
+__attribute__((optimize("fp-contract=off")))
+static void quantize(const float *x, int n, float headroom, uint8_t *kb, uint8_t *neg, float *xscale) {
+    float xmax = max_abs_pairs(x, n / 2);
+    if (xmax == 0.0f) xmax = 1.0f;
+    float inv = 256.0f * headroom / xmax;
+    CAST_SetGQR6(GQR_TYPE_U8, 0);
+    quantize_pairs(x, n / 2, inv, kb);
+    for (int k = 0; k < n; k++) { // v < 0.0f, from the float's bits: the sign is set and it is not -0
+        uint32_t bits;
+        memcpy(&bits, x + k, sizeof(bits));
+        neg[k] = bits > 0x80000000u;
+    }
+    *xscale = xmax / headroom;
+}
+
+int gxm_check_quantize(int *total) {
+    static float x[64];
+    static uint8_t kb[2][64], neg[2][64];
+    static const float headrooms[] = {0.25f, 0.5f, 1.0f};
+    uint32_t seed = 12345;
+    int bad = 0;
+    *total = 0;
+    for (int round = 0; round < 3000; round++) {
+        int n = 16 << (round % 3);
+        float size = (float)(1 + round % 7) * 0.37f, scale[2];
+        for (int k = 0; k < n; k++) {
+            seed = seed * 1664525u + 1013904223u;
+            x[k] = ((float)(int)(seed >> 8 & 0xffff) - 32768.0f) / 32768.0f * size;
+            if (round % 5 == 1) x[k] = (float)((int)(seed >> 12 & 0x3ff) - 512) / 512.0f; // halves of a step, zeros
+            if (seed >> 28 == 0) x[k] = 0.0f;
+            if (seed >> 28 == 1) x[k] = -0.0f;
+        }
+        if (round % 11 == 3) memset(x, 0, sizeof(x));
+        float headroom = headrooms[round % 3];
+        quantize_ref(x, n, headroom, kb[0], neg[0], &scale[0]);
+        quantize(x, n, headroom, kb[1], neg[1], &scale[1]);
+        bad += memcmp(kb[0], kb[1], n) != 0 || memcmp(neg[0], neg[1], n) != 0 || memcmp(&scale[0], &scale[1], sizeof(float)) != 0;
+        (*total)++;
+    }
+    return bad;
 }
 
 static void draw_quad(int x0, int y0, int w, int h) {

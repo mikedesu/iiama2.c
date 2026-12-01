@@ -97,6 +97,10 @@ typedef struct {
 int gxm_probe_shape(const LlmModel *m, const LlmMatrix *const *w, const int *rows, int n, int cols, int pw, int blend,
                     const float *x, GxmShape *out);
 
+// The activations' quantization in paired singles against the plain C it replaces, on made-up vectors:
+// how many of *total came out different in any bit (0 is right).
+int gxm_check_quantize(int *total);
+
 void gxm_get_stats(GxmStats *out);
 void gxm_reset_stats(void);
 
