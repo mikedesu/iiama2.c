@@ -17,7 +17,8 @@
 // it runs every engine on the same greedy story, prints a comparison, and
 // writes it to SD:/llama/bench_out.txt (see run_bench). Started over the network
 // with arguments (wiiload), it takes those as bench.txt's lines, and a line
-// "report HOST PORT" sends the comparison there (see load_options). If
+// "report HOST PORT" sends the comparison there (see load_options). A line
+// "fetch HOST PORT" gets the model of a "model NAME" line from there first. If
 // SD:/llama/autoplay.txt exists, it tells one story at boot without waiting for
 // the Wii Remote (see read_autoplay).
 
@@ -247,6 +248,21 @@ static void out_screen(const char *fmt, ...) {
     va_end(ap);
 }
 
+// "report HOST PORT" among the options: what the run says also goes to tools/wii_receive.py listening
+// there, as bench_out.txt, and the app then leaves by itself: nobody may be at the console. g_kept is that text.
+static char g_report_host[16];
+static int g_report_port, g_report_sent;
+static char g_kept[32 * 1024];
+static size_t g_kept_len;
+
+static void keep(const char *text) {
+    size_t len = strlen(text);
+    if (g_kept_len + len < sizeof(g_kept)) {
+        memcpy(g_kept + g_kept_len, text, len);
+        g_kept_len += len;
+    }
+}
+
 // Status messages go to the TV and to Dolphin's log (SYS_Report is a no-op on a real Wii).
 static void say(const char *fmt, ...) {
     char buf[256];
@@ -256,11 +272,26 @@ static void say(const char *fmt, ...) {
     va_end(ap);
     fputs(buf, stdout);
     SYS_Report("%s", buf);
+    keep(buf);
 }
 
 // ----------------------------------------------------------------------------
 
+// After the last timed run: bringing the network up takes seconds.
+static void send_report(void) {
+    if (!g_report_port || g_report_sent) return;
+    g_report_sent = 1;
+    printf("\n  Sending this to %s:%d...\n", g_report_host, g_report_port);
+    if (report_open(g_report_host, g_report_port, "iiama2") == 0 && report_file("bench_out.txt", g_kept, g_kept_len) == 0)
+        report_close();
+    printf("  %s\n", report_note());
+}
+
 static void wait_for_home(void) {
+    if (g_report_port) { // a run over the network: say what happened and leave, so that the loader can take the next build
+        send_report();
+        exit(0);
+    }
     printf("\n\n  Press HOME or START to return to the Homebrew Channel.\n");
     while (SYS_MainLoop()) {
         if (buttons_down(0) & WPAD_BUTTON_HOME) exit(0);
@@ -315,6 +346,25 @@ static const char *next_option(const char *at, char *line, size_t size) {
     return *at ? at + 1 : at;
 }
 
+// "report HOST PORT" and "fetch HOST PORT" among the options (see send_report and fetch_model).
+static char g_fetch_host[16];
+static int g_fetch_port;
+
+static void read_network_options(void) {
+    char line[64], host[16];
+    int port;
+    for (const char *at = g_options; (at = next_option(at, line, sizeof(line)));) {
+        if (sscanf(line, "report %15s %d", host, &port) == 2 && port > 0 && port < 65536) {
+            strcpy(g_report_host, host);
+            g_report_port = port;
+        }
+        if (sscanf(line, "fetch %15s %d", host, &port) == 2 && port > 0 && port < 65536) {
+            strcpy(g_fetch_host, host);
+            g_fetch_port = port;
+        }
+    }
+}
+
 // "model NAME" among the options: the bench runs on a second model, the one in <root>/llama/NAME/, and leaves
 // /llama/model.bin alone. NAME is up to 24 letters, digits, '-' and '_'. g_model_folder is "NAME/" then.
 static char g_model_folder[26];
@@ -332,10 +382,34 @@ static void read_model_folder(void) {
     }
 }
 
+// "fetch HOST PORT" with "model NAME": before the model is loaded, tools/wii_send.py at HOST:PORT sends
+// model.bin and tokenizer.bin for <root>/llama/NAME/, so that a new model needs no trip of the SD card
+// either. A file that is there already with the same bytes is not sent again. Nothing is overwritten: if
+// the folder holds other files of those names, they stay. Returns 0 when the model that was asked for is
+// in the folder. Otherwise the run ends: a bench of some other model would only mislead.
+static int fetch_model(const char *root) {
+    if (!g_fetch_port || !g_model_folder[0]) return 0;
+    char folder[64], what[32];
+    snprintf(folder, sizeof(folder), "%s/llama/%s", root, g_model_folder);
+    folder[strlen(folder) - 1] = '\0'; // without the '/' at its end
+    snprintf(what, sizeof(what), "%s", g_model_folder);
+    what[strlen(what) - 1] = '\0';
+    say("  Getting the model %s from %s:%d\n", what, g_fetch_host, g_fetch_port);
+    int rc = report_fetch(g_fetch_host, g_fetch_port, what, folder, on_progress);
+    say("\n  %s\n", report_note());
+    g_fetch_port = 0; // once
+    return rc;
+}
+
 static int try_load(LlmModel *m, LlmTokenizer *t, const char *root) {
     char model_path[64], tok_path[64];
     load_options(root);
     read_model_folder();
+    read_network_options();
+    if (fetch_model(root)) {
+        say("  The model did not arrive, so there is nothing to run.\n");
+        wait_for_home();
+    }
     snprintf(model_path, sizeof(model_path), "%s/llama/%smodel.bin", root, g_model_folder);
     snprintf(tok_path, sizeof(tok_path), "%s/llama/%stokenizer.bin", root, g_model_folder);
     FILE *probe = fopen(model_path, "rb");
@@ -393,13 +467,6 @@ static void draw_menu(const LlmModel *m, int prompt_idx, float temp, int engine)
 
 static FILE *g_bench_file;
 
-// "report HOST PORT" among the options: the bench's text also goes to tools/wii_receive.py listening there,
-// as bench_out.txt, and the app then leaves by itself. g_kept is that text.
-static char g_report_host[16];
-static int g_report_port;
-static char g_kept[32 * 1024];
-static size_t g_kept_len;
-
 static void report(const char *fmt, ...) {
     char buf[1024];
     va_list ap;
@@ -408,11 +475,7 @@ static void report(const char *fmt, ...) {
     va_end(ap);
     fputs(buf, stdout);
     SYS_Report("%s", buf);
-    size_t len = strlen(buf);
-    if (g_kept_len + len < sizeof(g_kept)) {
-        memcpy(g_kept + g_kept_len, buf, len);
-        g_kept_len += len;
-    }
+    keep(buf);
     if (g_bench_file) { // synced line by line, so a crash or hang still leaves the log on the card
         fputs(buf, g_bench_file);
         fflush(g_bench_file);
@@ -565,11 +628,6 @@ static void run_bench(LlmModel *m, LlmTokenizer *t, const char *root) {
                 if (v < 1) break;
                 sums[n_sums++] = (int)v;
             }
-        char host[16];
-        if (sscanf(line, "report %15s %d", host, &n) == 2 && n > 0 && n < 65536) {
-            strcpy(g_report_host, host);
-            g_report_port = n;
-        }
     }
     snprintf(path, sizeof(path), "%s/llama/bench_out.txt", root);
     g_bench_file = fopen(path, "w");
@@ -643,15 +701,8 @@ static void run_bench(LlmModel *m, LlmTokenizer *t, const char *root) {
     report("\ndone\n");
     if (g_bench_file) fclose(g_bench_file);
     g_bench_file = NULL;
-    if (g_report_port) { // after the last timed run: bringing the network up takes seconds
-        say("\n  Sending this to %s:%d...\n", g_report_host, g_report_port);
-        if (report_open(g_report_host, g_report_port, "iiama2") == 0 &&
-            report_file("bench_out.txt", g_kept, g_kept_len) == 0)
-            report_close();
-        say("  %s\n", report_note());
-    }
+    send_report();
     if (poweroff) SYS_ResetSystem(SYS_POWEROFF, 0, 0); // ends a headless Dolphin run
-    if (g_report_port) exit(0); // back to the loader, which can take the next build
     wait_for_home();
 }
 
@@ -725,6 +776,10 @@ extern void __exception_setreload(int seconds); // libogc: after a crash, back t
 
 int main(int argc, char **argv) {
     options_from_args(argc, argv);
+    read_network_options();
+    // A run that reports over the network may have nobody at the console: a crash then shows its screen for
+    // 20 seconds and returns to the loader, where the next build can be sent.
+    if (g_report_port) __exception_setreload(20);
     init_video();
     clear_screen();
     printf("\n  iiama2.c: a tiny language model on a 2006 game console\n\n");
@@ -750,9 +805,7 @@ int main(int argc, char **argv) {
     // libogc leaves them off. On a real Wii they are worth 19% to the CPU engine and 5.5% to GPU fast, in
     // the loops that stream memory. A bench with "l2enhance" measures both ways and makes this call itself.
     if (!bench_asks_for("l2enhance")) L2Enhance();
-    // A run that reports over the network may have nobody at the console: a crash then shows its screen for
-    // 20 seconds and returns to the loader, where the next build can be sent.
-    if (bench_asks_for("report ")) __exception_setreload(20);
+    if (g_report_port) __exception_setreload(20); // again, for a "report" line that came from bench.txt
     if (file_exists(root, "probe.txt")) run_probe(&model, root);
     if (g_bench) run_bench(&model, &tok, root);
 
