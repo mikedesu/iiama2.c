@@ -21,4 +21,7 @@ const char *portrait_note(void);
 // The picture of that number, with its top left corner at x, y. A number past the last draws the last.
 void portrait_draw(int number, int x, int y);
 
+// Gives the pictures back. portrait_load() can be called anew afterwards.
+void portrait_unload(void);
+
 #endif

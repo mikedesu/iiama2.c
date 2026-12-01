@@ -34,6 +34,10 @@ int portrait_load(const char *folder) {
 
 const char *portrait_note(void) { return note; }
 
+void portrait_unload(void) {
+    while (count > 0) UnloadTexture(pictures[--count]);
+}
+
 void portrait_draw(int number, int x, int y) {
     if (!count) return;
     if (number >= count) number = count - 1;
