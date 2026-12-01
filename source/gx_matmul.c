@@ -12,6 +12,7 @@
 //   * the CPU copies the framebuffer back and sums the passes in float
 // clamp8 runs on a twin of each layer matrix with one weight scale per row, which
 // saturates less and lets the readback skip the scales (run_rows, sum_pixel).
+// GXM_SUM draws that twin the classifier's way: a run of passes into the same pixels (run_sum).
 // The classifier is different: its passes all blend into the same pixels, so the
 // framebuffer does the summing and the CPU reads one byte per row (run_blend).
 // Layer matrices that multiply the same x (wq, wk, wv and w1, w3) go up stacked, as
@@ -34,7 +35,7 @@
 #define PLANES 8        // input columns per texture, side by side
 #define PLANE_W_MAX 128 // so a texture is at most 8 * 128 = 1024 texels wide
 #define MAX_PASSES 128  // up to 1024 input columns
-#define LAYOUT_BLEND 2  // load_layout()'s third setup, next to GXM_CLAMP8 and GXM_EXACT11
+#define LAYOUT_BLEND 3  // load_layout()'s third setup, next to GXM_CLAMP8 and GXM_EXACT11
 
 // The blended classifier: x's headroom, the framebuffer's starting value, and the TEV's offset per pass.
 // Must match BLEND in tools/tev_sim/gxmatmul.py.
@@ -86,6 +87,7 @@ static int g_shared;           // the app called GX_Init and draws with GX too (
 static int g_state_set;        // set_state()'s GPU state is still loaded (gxm_forget_state)
 static int g_mode = GXM_CLAMP8;
 static float g_headroom = 0.5f;
+static int g_sum_groups = 1;   // GXM_SUM: sums per row (gxm_set_sum)
 // Framebuffer copies land in g_hot when they fit. It's allocated before the model (gxm_reserve), so it's
 // in MEM1, which the CPU streams ~2.8x faster than MEM2 (408 vs 147 MB/s on a Wii); g_readbuf is MEM2.
 #define HOT_BYTES (128 * 1024)
@@ -201,6 +203,8 @@ void gxm_set_mode(int out_mode, float headroom) {
     g_mode = out_mode;
     g_headroom = headroom;
 }
+
+void gxm_set_sum(int groups) { g_sum_groups = groups < 1 ? 1 : groups; }
 
 // The parts of the TEV setup that don't change from pass to pass.
 static void load_layout(int mode) {
@@ -808,17 +812,113 @@ static void run_rows(GxMat *g, float *xout, const float *x) {
     g_stats.matmuls++;
 }
 
+// GXM_SUM: a layer matrix's passes added up in the framebuffer, the way run_blend does it for the output
+// layer, on clamp8's per-row textures in their 4-pixel-wide regions. The passes go in `groups` runs, each
+// into its own pixels and with its own activation scale: group i draws at x = i * pw, pass after pass over
+// the same pixels. The first pass of a run replaces them with A0 + C0 + sum, odd passes flip every stage's
+// sign and subtract (C0 - sum), even passes add (C0 + sum). The C0s cancel in pairs, so a run ends at
+// A0 + its sum (+ C0 after an odd number of passes), as long as nothing left 0..255 on the way. One copy
+// brings all groups back, side by side: a pixel's bytes are one 64-byte tile apart from group to group,
+// which is the stride sum_pixel walks. It takes 128 off every byte, and `corr` puts the difference right.
+// A0 sits in the middle of what the sum may be on the way: -A0 .. 255 - A0 - C0.
+#define SUM_C0 32
+#define SUM_A0 111
+#define SUM_MAX_GROUPS 48
+
+static int sum_groups(const GxMat *g) {
+    int passes = g->cols / 16, n = g_sum_groups < passes ? g_sum_groups : passes;
+    if (n > SUM_MAX_GROUPS) n = SUM_MAX_GROUPS;
+    if (n * g->pw > EFB_W) n = EFB_W / g->pw;
+    return n;
+}
+
+static void run_sum(GxMat *g, float *xout, const float *x) {
+    static uint8_t kb[MAX_PASSES * PLANES], neg[MAX_PASSES * PLANES];
+    int passes = g->cols / 16, groups = sum_groups(g);
+    int base[SUM_MAX_GROUPS];
+    float corr = 0.0f;
+    uint64_t ta = gettime();
+    load_layout(LAYOUT_BLEND);
+    GX_SetNumTevStages(16);
+    for (int gi = 0, p = 0; gi < groups; gi++) {
+        int np = passes / groups + (gi < passes % groups); // as numpy's array_split shares them out
+        quantize(x + 16 * p, 16 * np, g_headroom, kb, neg, &g_xscale[gi]);
+        for (int i = 0; i < np; i++, p++) {
+            int odd = i & 1;
+            set_pass(kb + 16 * i, neg + 16 * i, 16, odd, GX_CC_C0, 1);
+            if (i < 2) {
+                s16 c = i == 0 ? SUM_A0 + SUM_C0 : SUM_C0;
+                GXColorS10 c0 = {c, c, c, c};
+                GX_SetTevColorS10(GX_TEVREG0, c0);
+            }
+            GX_SetBlendMode(i == 0 ? GX_BM_NONE : odd ? GX_BM_SUBTRACT : GX_BM_BLEND, GX_BL_ONE, GX_BL_ONE, GX_LO_CLEAR);
+            set_textures(g, 2 * p, 2, p == 0);
+            draw_quad(gi * g->pw, 0, g->pw, g->ph);
+        }
+        base[gi] = SUM_A0 + (np & 1 ? SUM_C0 : 0);
+        corr += g_xscale[gi] * (float)(base[gi] - 128);
+    }
+    GX_SetBlendMode(GX_BM_NONE, GX_BL_ONE, GX_BL_ZERO, GX_LO_CLEAR);
+    int cw = groups * g->pw;
+    uint8_t *buf = copy_buf((size_t)cw * g->ph * 4);
+    GX_SetTexCopySrc(0, 0, cw, g->ph);
+    GX_SetTexCopyDst(cw, g->ph, GX_TF_RGBA8, GX_FALSE);
+    GX_CopyTex(buf, GX_FALSE);
+    uint16_t tok = put_token();
+    uint64_t tb = gettime();
+    wait_token(tok);
+    uint64_t tc = gettime();
+    DCInvalidateRange(buf, cw * g->ph * 4);
+    g_last_copy = buf;
+    g_last_cw = cw;
+    g_last_ch = g->ph;
+
+    if (g_partials) { // the selftest hash: every row's sums as integers
+        for (int pix = 0; pix < g->npx; pix++)
+            for (int gi = 0; gi < groups; gi++) {
+                int rgb[3];
+                read_rgb(buf, cw, gi * g->pw + pix % g->pw, pix / g->pw, rgb);
+                for (int c = 0; c < 3 && 3 * pix + c < g->rows; c++)
+                    g_partials[(size_t)(3 * pix + c) * groups + gi] = (int16_t)(rgb[c] - base[gi]);
+            }
+    } else {
+        memset(g_acc, 0, 3 * g->npx * sizeof(float));
+        CAST_SetGQR6(GQR_TYPE_U8, 0);
+        for (int ty = 0; ty < g->ph / 4; ty++) {
+            for (int tx = 0; tx < g->pw / 4; tx++) {
+                const uint8_t *t = buf + ((size_t)ty * (cw / 4) + tx) * 64;
+                for (int i = 0; i < 16; i++) {
+                    int pix = (ty * 4 + (i >> 2)) * g->pw + tx * 4 + (i & 3);
+                    if (pix < g->npx) sum_pixel(t + 2 * i + 1, t + 32 + 2 * i, (g->pw / 4) * 64, g_xscale, groups, g_acc + 3 * pix);
+                }
+            }
+        }
+        if (xout)
+            for (int r = 0; r < g->rows; r++) xout[r] = g->srow[r] * (g_acc[r] - corr);
+    }
+    uint64_t td = gettime();
+    g_stats.draw_ticks += tb - ta;
+    g_stats.wait_ticks += tc - tb;
+    g_stats.reduce_ticks += td - tc;
+    g_stats.draws += passes;
+    g_stats.matmuls++;
+}
+
 static void run(GxMat *g, float *xout, const float *x) {
     if (!g_state_set) set_state();
     if (g->kind == SCALES_BLEND) {
         run_blend(g, xout, x);
         return;
     }
+    if (g_mode == GXM_SUM && g->per_row) {
+        run_sum(g->per_row, xout, x);
+        return;
+    }
     if (g_mode == GXM_CLAMP8 && g->per_row) {
         run_rows(g->per_row, xout, x);
         return;
     }
-    int clamp8 = g_mode == GXM_CLAMP8;
+    int clamp8 = g_mode != GXM_EXACT11; // GXM_SUM without a per-row twin: plain clamp8
     int pc = clamp8 ? 16 : 8, draws = clamp8 ? 1 : 2;
     int passes = g->cols / pc, tex_per_pass = pc / PLANES;
     int slots_x = EFB_W / g->pw, slots = slots_x * (EFB_H / g->ph);
@@ -828,7 +928,7 @@ static void run(GxMat *g, float *xout, const float *x) {
     int hot = g_hot ? HOT_BYTES / (slots_x * g->pw * g->ph * 4) * slots_x / draws : 0;
     if (hot > 0 && hot < per_batch) per_batch = hot;
 
-    load_layout(g_mode);
+    load_layout(clamp8 ? GXM_CLAMP8 : GXM_EXACT11);
     if (xout) memset(xout, 0, g->rows * sizeof(float));
 
     uint8_t kb[16], neg[16];
@@ -880,7 +980,8 @@ void gxm_matmul(void *gpu, float *xout, const float *x) { run((GxMat *)gpu, xout
 
 uint32_t gxm_partials_hash(void *gpu, const float *x, int rows) {
     GxMat *g = (GxMat *)gpu;
-    int passes = g->kind == SCALES_BLEND ? 1 : g->cols / (g_mode == GXM_CLAMP8 ? 16 : 8); // blended: one sum per row
+    int passes = g->kind == SCALES_BLEND ? 1 : g->cols / (g_mode == GXM_EXACT11 ? 8 : 16); // blended: one sum per row
+    if (g->kind != SCALES_BLEND && g_mode == GXM_SUM && g->per_row) passes = sum_groups(g->per_row); // a sum per group
     g_partials = (int16_t *)calloc((size_t)g->rows * passes, sizeof(int16_t));
     if (!g_partials) return 0;
     run(g, NULL, x);
@@ -959,6 +1060,74 @@ float gxm_time_draws(void *gpu, int stages, int fmt, int tiny) {
     GX_SetBlendMode(GX_BM_NONE, GX_BL_ONE, GX_BL_ZERO, GX_LO_CLEAR);
     g_layout = -1;
     return ticks_to_microsecs(t1 - t0) / 1000.0f;
+}
+
+float gxm_time_passes(void *gpu, int reps, const GxmTiming *t, float *issue_us) {
+    static uint8_t small[32 * 4 * 4] __attribute__((aligned(32))); // 32 x 4 RGBA8, sampled over and over
+    GxMat *g = (GxMat *)gpu;
+    if (g->per_row) g = g->per_row; // what GPU fast draws
+    int passes = g->cols / 16, slots = EFB_W / g->pw, n = 0, mode = -1;
+    uint8_t kb[16], neg[16];
+    memset(kb, 100, sizeof(kb));
+    memset(neg, 0, sizeof(neg));
+    if (!g_state_set) set_state();
+    g_layout = -1;
+    load_layout(LAYOUT_BLEND);
+    if (t->tex == 2)
+        for (int k = 0; k < 16; k++) GX_SetTevOrder(GX_TEVSTAGE0 + k, GX_TEXCOORDNULL, GX_TEXMAP_NULL, GX_COLORNULL);
+    GXColorS10 c0 = {64, 64, 64, 64};
+    GX_SetTevColorS10(GX_TEVREG0, c0);
+    GX_SetNumTevStages(t->stages);
+    GXTexObj obj;
+    if (t->tex == 1) {
+        memset(small, 77, sizeof(small));
+        DCFlushRange(small, sizeof(small));
+        GX_InitTexObj(&obj, small, 32, 4, GX_TF_RGBA8, GX_REPEAT, GX_REPEAT, GX_FALSE);
+        GX_InitTexObjFilterMode(&obj, GX_NEAR, GX_NEAR);
+        GX_LoadTexObj(&obj, GX_TEXMAP0);
+        GX_LoadTexObj(&obj, GX_TEXMAP1);
+    }
+    int copy_h = t->copy * g->ph > EFB_H ? EFB_H / g->ph * g->ph : t->copy * g->ph; // as tall as run_rows' chunks
+    uint8_t *buf = copy_buf((size_t)g->pw * (copy_h ? copy_h : g->ph) * 4);
+    static float xs[MAX_PASSES * PLANES];
+    static uint8_t qb[MAX_PASSES * PLANES], qn[MAX_PASSES * PLANES];
+    for (int k = 0; k < g->cols; k++) xs[k] = (float)(((k * 37) % 101) - 50) / 16.0f;
+    GX_DrawDone();
+    uint64_t t0 = gettime();
+    for (int r = 0; r < reps; r++) {
+        if (t->matmul & 8) {
+            float scale;
+            quantize(xs, g->cols, 0.25f, qb, qn, &scale);
+        }
+        for (int p = 0; p < passes; p++, n++) {
+            int odd = p & 1, first = n == 0;
+            if (first || (t->per_pass & 1)) set_pass(kb, neg, 16, t->blend == 2 ? odd : 0, GX_CC_C0, 1);
+            if (t->tex == 0 && (first || (t->per_pass & 2))) set_textures(g, 2 * p, 2, first || (p == 0 && (t->matmul & 1)));
+            int want = t->blend == 0 ? GX_BM_NONE : t->blend == 1 ? GX_BM_BLEND : t->blend == 3 ? GX_BM_SUBTRACT
+                                                                 : odd ? GX_BM_SUBTRACT : GX_BM_BLEND;
+            if (want != mode) GX_SetBlendMode(mode = want, GX_BL_ONE, want == GX_BM_NONE ? GX_BL_ZERO : GX_BL_ONE, GX_LO_CLEAR);
+            draw_quad(t->spread ? (n % slots) * g->pw : 0, 0, g->pw, g->ph);
+            if (t->copy && (p + 1) % t->copy == 0) {
+                GX_SetTexCopySrc(0, 0, g->pw, copy_h);
+                GX_SetTexCopyDst(g->pw, copy_h, GX_TF_RGBA8, GX_FALSE);
+                GX_CopyTex(buf, GX_FALSE);
+            }
+        }
+        if (t->matmul & 2) {
+            GX_SetTexCopySrc(0, 0, g->pw, g->ph);
+            GX_SetTexCopyDst(g->pw, g->ph, GX_TF_RGBA8, GX_FALSE);
+            GX_CopyTex(buf, GX_FALSE);
+        }
+        if (t->matmul & 4) wait_token(put_token());
+    }
+    GX_Flush();
+    uint64_t t1 = gettime();
+    GX_DrawDone();
+    uint64_t t2 = gettime();
+    GX_SetBlendMode(GX_BM_NONE, GX_BL_ONE, GX_BL_ZERO, GX_LO_CLEAR);
+    g_layout = -1;
+    if (issue_us) *issue_us = (float)ticks_to_nanosecs(t1 - t0) / 1000.0f / n;
+    return (float)ticks_to_nanosecs(t2 - t0) / 1000.0f / n;
 }
 
 int gxm_probe_shape(const LlmModel *m, const LlmMatrix *const *w, const int *rows, int n, int cols, int pw, int blend,

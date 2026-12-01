@@ -71,6 +71,10 @@ static const Engine ENGINES[] = {
 };
 #define N_ENGINES ((int)(sizeof(ENGINES) / sizeof(ENGINES[0])))
 
+// A try, for the bench only ("sum" in its options): GPU fast's draws with each matrix's passes added up in
+// the framebuffer, so the CPU reads a few bytes per row. Coarse as it is: the bench is after its speed.
+static const Engine SUM_ENGINE = {"GPU, sums on the chip", LLM_MODE_GPU, GXM_SUM, 0.25f, 256};
+
 static int g_gpu_cls, g_gpu_layers; // what got uploaded
 static char g_gpu_note[160] = "";
 
@@ -472,6 +476,48 @@ static int out_mode_benched(int out_mode, int skip) {
     return 0;
 }
 
+// "gputime" among the bench's options: what the GPU's time for a layer matrix's passes is made of
+// (gxm_time_passes). One line per matrix and way of drawing: microseconds per pass until the GPU is done, and
+// in brackets the CPU's part, writing the commands.
+static void bench_gputime(LlmModel *m) {
+    static const struct { const char *name; GxmTiming t; } ways[] = {
+        {"as GPU fast, a copy per 6", {0, 0, 16, 3, 1, 6}},
+        {"side by side", {0, 0, 16, 3, 1, 0}},
+        {"same pixels", {0, 0, 16, 3, 0, 0}},
+        {"same pixels, added", {1, 0, 16, 3, 0, 0}},
+        {"same pixels, subtracted", {3, 0, 16, 3, 0, 0}},
+        {"same pixels, add and subtract in turn", {2, 0, 16, 3, 0, 0}},
+        {"side by side, add and subtract in turn", {2, 0, 16, 3, 1, 0}},
+        {"side by side, added", {1, 0, 16, 3, 1, 0}},
+        {"side by side, one small texture", {0, 1, 16, 1, 1, 0}},
+        {"side by side, no texture", {0, 2, 16, 1, 1, 0}},
+        {"side by side, 1 stage", {0, 0, 1, 3, 1, 0}},
+        {"side by side, 8 stages", {0, 0, 8, 3, 1, 0}},
+        {"side by side, textures not sent again", {0, 0, 16, 1, 1, 0}},
+        {"side by side, colors and ops not sent again", {0, 0, 16, 2, 1, 0}},
+        {"side by side, nothing sent again", {0, 0, 16, 0, 1, 0}},
+        // GXM_SUM's draws, and around them what a matmul does once
+        {"sum: textures loaded whole", {2, 0, 16, 3, 0, 0, 1}},
+        {"sum: a copy at the end", {2, 0, 16, 3, 0, 0, 2}},
+        {"sum: a token waited for", {2, 0, 16, 3, 0, 0, 4}},
+        {"sum: quantizing first", {2, 0, 16, 3, 0, 0, 8}},
+        {"sum: copy and token", {2, 0, 16, 3, 0, 0, 6}},
+        {"sum: all four", {2, 0, 16, 3, 0, 0, 15}},
+    };
+    LlmLayer *L = &m->layers[0];
+    struct { const char *name; void *gpu; int rows, cols; } mats[] = {
+        {"w1", L->w1.gpu, m->c.hidden_dim, m->c.dim}, {"wq", L->wq.gpu, m->c.dim, m->c.dim}, {"w2", L->w2.gpu, m->c.dim, m->c.hidden_dim}};
+    for (int i = 0; i < 3; i++) {
+        if (!mats[i].gpu) continue;
+        report("gputime %s (%d rows, %d passes), us per pass:\n", mats[i].name, mats[i].rows, mats[i].cols / 16);
+        for (unsigned w = 0; w < sizeof(ways) / sizeof(ways[0]); w++) {
+            float issue, us = gxm_time_passes(mats[i].gpu, 480 / (mats[i].cols / 16), &ways[w].t, &issue);
+            us = gxm_time_passes(mats[i].gpu, 480 / (mats[i].cols / 16), &ways[w].t, &issue); // the second time counts
+            report("  %-44s %6.2f (%.2f)\n", ways[w].name, us, issue);
+        }
+    }
+}
+
 // One run of the bench: the story from PROMPTS[0], greedy or sampled at `temp`, with the engine that is set.
 static int bench_run(LlmModel *m, LlmTokenizer *t, const char *name, float temp, int steps) {
     LlmSampler s;
@@ -502,6 +548,8 @@ static void run_bench(LlmModel *m, LlmTokenizer *t, const char *root) {
     float temp = 0.0f; // "temp X": after the greedy runs, every engine again sampling at X (top-p 0.9, seed 1)
     int l2 = 0; // "l2enhance": main() leaves the L2 cache as libogc set it up, and all of those runs come twice,
                 // without and then with libogc's L2Enhance()
+    int sums[8], n_sums = 0; // "sum N ...": after those runs, SUM_ENGINE's greedy story with N sums per row, for each N
+    int gputime = 0; // "gputime": see bench_gputime
     char line[64];
     for (const char *at = g_options; (at = next_option(at, line, sizeof(line)));) {
         int n;
@@ -510,6 +558,13 @@ static void run_bench(LlmModel *m, LlmTokenizer *t, const char *root) {
         if (sscanf(line, "skip %d", &n) == 1 && n >= 0 && n < N_ENGINES) skip |= 1 << n;
         if (sscanf(line, "temp %f", &temp) == 1 && (temp < 0.0f || temp > 1.5f)) temp = 0.0f;
         if (strncmp(line, "l2enhance", 9) == 0) l2 = 1;
+        if (strncmp(line, "gputime", 7) == 0) gputime = 1;
+        if (strncmp(line, "sum ", 4) == 0)
+            for (char *c = line + 4; *c && n_sums < 8;) {
+                long v = strtol(c, &c, 10);
+                if (v < 1) break;
+                sums[n_sums++] = (int)v;
+            }
         char host[16];
         if (sscanf(line, "report %15s %d", host, &n) == 2 && n > 0 && n < 65536) {
             strcpy(g_report_host, host);
@@ -544,9 +599,17 @@ static void run_bench(LlmModel *m, LlmTokenizer *t, const char *root) {
                    (unsigned long)gxm_partials_hash(w1, x, m->c.hidden_dim),
                    (unsigned long)gxm_partials_hash(L->w2.gpu, x, m->c.dim));
         }
+        for (int i = 0; i < n_sums && g_gpu_layers; i++) {
+            gxm_set_mode(SUM_ENGINE.out_mode, SUM_ENGINE.headroom);
+            gxm_set_sum(sums[i]);
+            report("selftest sum %d headroom %.2f: w1 %08lx w2 %08lx\n", sums[i], SUM_ENGINE.headroom,
+                   (unsigned long)gxm_partials_hash(w1, x, m->c.hidden_dim),
+                   (unsigned long)gxm_partials_hash(L->w2.gpu, x, m->c.dim));
+        }
         if (gxm_tokens_failed()) report("warning: GPU draw-sync tokens timed out; matmuls fell back to GX_DrawDone\n");
         free(x);
     }
+    if (gputime && g_gpu_cls && g_gpu_layers) bench_gputime(m);
     report("selftest exp: fn %08lx\n", (unsigned long)llm_check_exp());
     int ps_total, ps_bad = llm_check_paired_singles(m, &ps_total);
     if (ps_total) report("paired singles: %d of %d int8 matmul and attention outputs differ from the scalar loops\n", ps_bad, ps_total);
@@ -563,6 +626,12 @@ static void run_bench(LlmModel *m, LlmTokenizer *t, const char *root) {
         int n = snprintf(name, sizeof(name), tp > 0.0f ? "%s, temperature %.1f" : "%s", ENGINES[e].name, tp);
         if (run >= runs) snprintf(name + n, sizeof(name) - n, ", L2Enhance on");
         if (bench_run(m, t, name, tp, steps)) break;
+    }
+    for (int i = 0; i < n_sums && g_gpu_cls && g_gpu_layers; i++) {
+        apply(m, &SUM_ENGINE);
+        gxm_set_sum(sums[i]);
+        snprintf(name, sizeof(name), "%s, %d per row", SUM_ENGINE.name, sums[i]);
+        if (bench_run(m, t, name, 0.0f, steps)) break;
     }
     m->prof = NULL;
     report("\ndone\n");

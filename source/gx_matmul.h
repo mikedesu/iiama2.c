@@ -9,6 +9,8 @@
 // How each pass's 11-bit sum gets out through 8-bit pixels (tools/tev_sim/gxmatmul.py has the details).
 #define GXM_CLAMP8 0  // 16 columns per draw; sums outside [-128, 127] saturate. Fast, ~4% error per matmul.
 #define GXM_EXACT11 1 // 8 columns, 2 draws; exact 11-bit sums. ~2.4x the GPU work, ~1% error.
+#define GXM_SUM 2     // clamp8's draws, added up in the framebuffer as the output layer's are: the CPU reads
+                      // a few bytes per row, not one per pass. A try: coarse (see gxm_set_sum).
 
 typedef struct {
     uint64_t draw_ticks;   // CPU time issuing GX commands
@@ -20,6 +22,9 @@ typedef struct {
 int gxm_reserve(void); // before loading the model: a small framebuffer-copy buffer in MEM1 (optional)
 int gxm_init(void);
 void gxm_set_mode(int out_mode, float headroom);
+// GXM_SUM: how many sums a row gets, each over a run of the matrix's passes with its own activation scale
+// (1: every pass into one byte). More sums are finer and cost a byte per row each to read back.
+void gxm_set_sum(int groups);
 
 // For an app that draws with GX itself, a UI through SDL and OpenGX say. gxm_share_gx, before gxm_init:
 // the app has called GX_Init, so gxm_init leaves that alone and the matmuls go through the app's FIFO.
@@ -63,6 +68,24 @@ int gxm_tokens_failed(void); // draw-sync tokens timed out, so matmuls fell back
 // memory read as another format no bigger), one small texture over and over (tiny), or none (fmt < 0).
 const void *gxm_texture_memory(void *gpu, size_t *bytes);
 float gxm_time_draws(void *gpu, int stages, int fmt, int tiny);
+
+// For the bench's "gputime": what the GPU's time for a layer matrix's passes is made of. Draws GPU fast's
+// passes for the matrix `reps` times over, as GxmTiming says, and returns the microseconds per pass until
+// the GPU is done with all of them. *issue_us is the CPU's part of that, writing the commands. Nothing is
+// read back, and what lands in the framebuffer means nothing.
+typedef struct {
+    int blend;     // 0: no blending. 1: every pass added. 2: add and subtract in turn, as GXM_SUM. 3: every pass subtracted
+    int tex;       // 0: the matrix's textures. 1: one small texture over and over. 2: none
+    int stages;    // TEV stages, 16 for the real thing
+    int per_pass;  // what is sent again for every pass: 1 the konst colors and the stages' ops, 2 the texture
+                   // addresses, 3 both (the real thing), 0 neither
+    int spread;    // 0: every pass over the same pixels. 1: every pass next to the one before
+    int copy;      // a framebuffer copy after every `copy` passes (0: none)
+    int matmul;    // what a real matmul does around its passes, for every one of the `reps`: 1 its first pass
+                   // loads the textures whole (GX_LoadTexObj), 2 a copy of its pixels at the end, 4 a draw-sync
+                   // token at the end that the CPU waits for, 8 the activations quantized before the first pass
+} GxmTiming;
+float gxm_time_passes(void *gpu, int reps, const GxmTiming *t, float *issue_us);
 // Probe: one matrix (or n stacked, like the engines' wq|wk|wv) uploaded with pass regions pw pixels wide
 // (blend: as the output layer, else as GPU fast's per-row textures), timed drawing every pass alone and as a
 // whole matmul in the current mode, with the GPU's clock count for the draws. Freed afterwards.
