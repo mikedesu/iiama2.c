@@ -154,6 +154,9 @@ float *llm_forward(LlmModel *m, int token, int pos);
 // On the Wii, int8 matmuls and attention use paired singles. Compares them with the scalar loops:
 // returns how many output floats differ in any bit (0 expected), and how many were compared in *total.
 int llm_check_paired_singles(const LlmModel *m, int *total);
+// On the Wii, SiLU, softmax and the int8 keys and values are worked out two floats at a time as well. Compares
+// them with the C loops on made-up values: how many results differ in any bit (0 expected), of *total.
+int llm_check_ps_exp(int *total);
 // FNV-1a of llm.c's exp over x = -100 .. 100 in steps of 1/128: check_dolphin.py compares it with the simulator.
 uint32_t llm_check_exp(void);
 int llm_encode(LlmTokenizer *t, const char *text, int bos, int eos, int *tokens, int *n_tokens);

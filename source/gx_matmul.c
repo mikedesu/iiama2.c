@@ -464,7 +464,8 @@ static void quantize_ref(const float *x, int n, float headroom, uint8_t *kb, uin
     *xscale = xmax / headroom;
 }
 
-// The largest |x| of 2 * pairs floats, two at a time. max(a, m) is ps_sel on a - m.
+// The largest |x| of 2 * pairs floats, two at a time. max(a, m) is ps_sel on a - m. The byte offsets that
+// addi counts up are "b" operands: in r0 an addi would read the number 0 instead of the register.
 static inline float max_abs_pairs(const float *x, int pairs) {
     float out[2];
     double v, d, m;
@@ -481,7 +482,7 @@ static inline float max_abs_pairs(const float *x, int pairs) {
                      "stfs %[m], 0(%[out])\n\t"
                      "ps_merge11 %[m], %[m], %[m]\n\t"
                      "stfs %[m], 4(%[out])\n\t"
-                     : [v] "=&f"(v), [d] "=&f"(d), [m] "=&f"(m), [off] "+r"(off)
+                     : [v] "=&f"(v), [d] "=&f"(d), [m] "=&f"(m), [off] "+b"(off)
                      : [x] "b"(x), [pairs] "r"(pairs), [out] "b"(out)
                      : "ctr", "memory");
     return out[0] > out[1] ? out[0] : out[1];
@@ -529,7 +530,7 @@ static inline void quantize_pairs(const float *x, int pairs, float inv, uint8_t 
                      "bdnz 1b\n\t"
                      : [v] "=&f"(v), [t] "=&f"(t), [r] "=&f"(r), [d] "=&f"(d), [lo] "=&f"(lo), [hi] "=&f"(hi),
                        [vinv] "=&f"(vinv), [magic] "=&f"(magic), [k256] "=&f"(k256), [k127] "=&f"(k127),
-                       [k128] "=&f"(k128), [k1] "=&f"(k1), [off] "+r"(off), [koff] "+r"(koff)
+                       [k128] "=&f"(k128), [k1] "=&f"(k1), [off] "+b"(off), [koff] "+b"(koff)
                      : [x] "b"(x), [kb] "b"(kb), [pairs] "r"(pairs), [inv] "f"(inv), [K] "b"(K)
                      : "ctr", "memory");
 }

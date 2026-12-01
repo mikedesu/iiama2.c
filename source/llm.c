@@ -278,7 +278,8 @@ static void init_lut(void) {
 #define I8F(v) g_i8_to_f32[(uint8_t)(v)]
 
 // One head's key or value vector -> int8, scale amax / 127. Must match quantize_kv in tools/tev_sim/llama.py.
-static void quantize_kv(const float *x, int n, int8_t *q, float *scale) {
+// This is the plain C of it: quantize_kv, further down, does the same two floats at a time on a Wii.
+static void quantize_kv_c(const float *x, int n, int8_t *q, float *scale) {
     float amax = 0.0f;
     for (int i = 0; i < n; i++)
         if (fabsf(x[i]) > amax) amax = fabsf(x[i]);
@@ -289,6 +290,8 @@ static void quantize_kv(const float *x, int n, int8_t *q, float *scale) {
         q[i] = (int8_t)(r > 127.0f ? 127 : r < -127.0f ? -127 : r);
     }
 }
+
+static void quantize_kv(const float *x, int n, int8_t *q, float *scale);
 
 static void matmul_f32(float *xout, const float *x, const float *w, int n, int d) {
     // W (d,n) @ x (n,) -> xout (d,)
@@ -631,7 +634,7 @@ uint32_t llm_check_exp(void) {
 #define EXPF exp_f
 #endif
 
-NO_FMA static void softmax(float *x, int size) { // no multiply-adds to fuse here: NO_FMA lets exp_f inline
+NO_FMA static void softmax_c(float *x, int size) { // no multiply-adds to fuse here: NO_FMA lets exp_f inline
     NO_FMA_BODY
     float max_val = x[0];
     for (int i = 1; i < size; i++)
@@ -645,7 +648,7 @@ NO_FMA static void softmax(float *x, int size) { // no multiply-adds to fuse her
 }
 
 // hb = silu(hb) * hb2, in a function of its own so exp_f can inline (no multiply-adds here to fuse either)
-NO_FMA static void silu_mul(float *hb, const float *hb2, int n) {
+NO_FMA static void silu_mul_c(float *hb, const float *hb2, int n) {
     NO_FMA_BODY
     for (int i = 0; i < n; i++) {
         float val = hb[i];
@@ -653,6 +656,310 @@ NO_FMA static void silu_mul(float *hb, const float *hb2, int n) {
         val *= hb2[i];
         hb[i] = val;
     }
+}
+
+#if defined(GEKKO) && !defined(LLM_EXACT_MATMUL)
+#define LLM_PS_EXP 1
+// exp_f, and with it SiLU, softmax and quantize_kv, two floats at a time with Broadway's paired singles.
+// Every paired-single operation is the C's float operation on both halves, rounded by itself and in the C's
+// order, so the results are the C's bit for bit: llm_check_ps_exp compares them. On a Wii the C took 100
+// cycles a value for SiLU (0.63 ms of a GPU-fast token) and 53 for a key or value (0.25 ms).
+
+// Constants in pairs, at the byte offsets EXP_CORE and the loops use.
+static const float PS_K[36] __attribute__((aligned(8))) = {
+    -87.0f, -87.0f, 88.0f, 88.0f, 1.44269504f, 1.44269504f, 12582912.0f, 12582912.0f,           // 0, 8, 16, 24
+    0.693359375f, 0.693359375f, -2.12194440e-4f, -2.12194440e-4f,                               // 32, 40
+    1.9875691500e-4f, 1.9875691500e-4f, 1.3981999507e-3f, 1.3981999507e-3f,                     // 48, 56
+    8.3334519073e-3f, 8.3334519073e-3f, 4.1665795894e-2f, 4.1665795894e-2f,                     // 64, 72
+    1.6666665459e-1f, 1.6666665459e-1f, 5.0000001201e-1f, 5.0000001201e-1f,                     // 80, 88
+    1.0f, 1.0f, INFINITY, INFINITY, 0.0f, 0.0f, 127.0f, 127.0f, -127.0f, -127.0f, 0.0f, 0.0f};  // 96 .. 136
+
+// 2^n for n = -126 .. 127: the floats exp_f makes from exponent bits. g_pow2 points at 2^0.
+static float g_pow2_table[254];
+static const float *g_pow2;
+
+static void init_pow2(void) {
+    if (g_pow2) return;
+    for (int n = -126; n <= 127; n++) {
+        union { uint32_t u; float f; } scale = {(uint32_t)(n + 127) << 23};
+        g_pow2_table[n + 126] = scale.f;
+    }
+    g_pow2 = g_pow2_table + 126;
+}
+
+// y = exp_f(x) for the pair in x. Needs magic and one loaded, K at PS_K, pow2 at g_pow2, tmp at 8 bytes of
+// its own, and the scratch registers xc, m, n, r, p, t, k (float) and i0, i1 (integer).
+// x is brought into -87 .. 88 first, so that every step stays finite, and the two ends are put right
+// afterwards from x itself: 0 below -87 and infinity above 88, as exp_f's two ifs.
+// n comes out as a float. exp_f turns it into an int for the exponent bits. Here the sum before it, n + 1.5 *
+// 2^23, is stored as it is: such a float's bits are 0x4b400000 + n, so its low half is n.
+#define EXP_CORE                                                                                              \
+    "psq_l %[k], 0(%[K]), 0, 0\n\t"                                                                           \
+    "ps_sub %[t], %[x], %[k]\n\t"                                                                             \
+    "ps_sel %[xc], %[t], %[x], %[k]\n\t" /* max(x, -87) */                                                    \
+    "psq_l %[k], 8(%[K]), 0, 0\n\t"                                                                           \
+    "ps_sub %[t], %[k], %[xc]\n\t"                                                                            \
+    "ps_sel %[xc], %[t], %[xc], %[k]\n\t" /* min(.., 88) */                                                   \
+    "psq_l %[k], 16(%[K]), 0, 0\n\t"                                                                          \
+    "ps_mul %[m], %[xc], %[k]\n\t"                                                                            \
+    "ps_add %[m], %[m], %[magic]\n\t"                                                                         \
+    "psq_st %[m], 0(%[tmp]), 0, 0\n\t"                                                                        \
+    "ps_sub %[n], %[m], %[magic]\n\t" /* n = x / ln2, rounded to nearest even */                              \
+    "psq_l %[k], 32(%[K]), 0, 0\n\t"                                                                          \
+    "ps_mul %[t], %[n], %[k]\n\t"                                                                             \
+    "ps_sub %[r], %[xc], %[t]\n\t"                                                                            \
+    "psq_l %[k], 40(%[K]), 0, 0\n\t"                                                                          \
+    "ps_mul %[t], %[n], %[k]\n\t"                                                                             \
+    "ps_sub %[r], %[r], %[t]\n\t" /* r = x - n ln2 */                                                         \
+    "psq_l %[p], 48(%[K]), 0, 0\n\t"                                                                          \
+    "psq_l %[k], 56(%[K]), 0, 0\n\t"                                                                          \
+    "ps_mul %[p], %[p], %[r]\n\t"                                                                             \
+    "ps_add %[p], %[p], %[k]\n\t"                                                                             \
+    "psq_l %[k], 64(%[K]), 0, 0\n\t"                                                                          \
+    "ps_mul %[p], %[p], %[r]\n\t"                                                                             \
+    "ps_add %[p], %[p], %[k]\n\t"                                                                             \
+    "psq_l %[k], 72(%[K]), 0, 0\n\t"                                                                          \
+    "ps_mul %[p], %[p], %[r]\n\t"                                                                             \
+    "ps_add %[p], %[p], %[k]\n\t"                                                                             \
+    "psq_l %[k], 80(%[K]), 0, 0\n\t"                                                                          \
+    "ps_mul %[p], %[p], %[r]\n\t"                                                                             \
+    "ps_add %[p], %[p], %[k]\n\t"                                                                             \
+    "psq_l %[k], 88(%[K]), 0, 0\n\t"                                                                          \
+    "ps_mul %[p], %[p], %[r]\n\t"                                                                             \
+    "ps_add %[p], %[p], %[k]\n\t"                                                                             \
+    "ps_mul %[t], %[r], %[r]\n\t"                                                                             \
+    "ps_mul %[p], %[p], %[t]\n\t"                                                                             \
+    "ps_add %[p], %[p], %[r]\n\t"                                                                             \
+    "ps_add %[p], %[p], %[one]\n\t" /* e^r */                                                                 \
+    "lha %[i0], 2(%[tmp])\n\t"                                                                                \
+    "lha %[i1], 6(%[tmp])\n\t"                                                                                \
+    "slwi %[i0], %[i0], 2\n\t"                                                                                \
+    "slwi %[i1], %[i1], 2\n\t"                                                                                \
+    "lfsx %[t], %[pow2], %[i0]\n\t"                                                                           \
+    "lfsx %[k], %[pow2], %[i1]\n\t"                                                                           \
+    "ps_merge00 %[t], %[t], %[k]\n\t"                                                                         \
+    "ps_mul %[y], %[p], %[t]\n\t" /* times 2^n */                                                             \
+    "psq_l %[k], 0(%[K]), 0, 0\n\t"                                                                           \
+    "ps_sub %[t], %[x], %[k]\n\t"                                                                             \
+    "psq_l %[k], 112(%[K]), 0, 0\n\t"                                                                         \
+    "ps_sel %[y], %[t], %[y], %[k]\n\t" /* x < -87: 0 */                                                      \
+    "psq_l %[k], 8(%[K]), 0, 0\n\t"                                                                           \
+    "ps_sub %[t], %[k], %[x]\n\t"                                                                             \
+    "psq_l %[k], 104(%[K]), 0, 0\n\t"                                                                         \
+    "ps_sel %[y], %[t], %[y], %[k]\n\t" /* x > 88: infinity */
+
+#define EXP_SCRATCH                                                                                           \
+    [x] "=&f"(x), [y] "=&f"(y), [xc] "=&f"(xc), [m] "=&f"(mm), [n] "=&f"(nn), [r] "=&f"(r), [p] "=&f"(p),     \
+        [t] "=&f"(t), [k] "=&f"(k), [magic] "=&f"(magic), [one] "=&f"(one), [i0] "=&r"(i0), [i1] "=&r"(i1)
+
+// silu_mul_c's loop for 2 * pairs floats.
+static void silu_mul_ps(float *hb, const float *hb2, int pairs) {
+    float tmp[2] __attribute__((aligned(8)));
+    double x, y, xc, mm, nn, r, p, t, k, magic, one, v;
+    int off = 0, i0, i1;
+    __asm__ volatile("psq_l %[magic], 24(%[K]), 0, 0\n\t"
+                     "psq_l %[one], 96(%[K]), 0, 0\n\t"
+                     "mtctr %[pairs]\n"
+                     "1:\n\t"
+                     "psq_lx %[v], %[hb], %[off], 0, 0\n\t"
+                     "ps_neg %[x], %[v]\n\t"
+                     EXP_CORE
+                     "ps_add %[y], %[one], %[y]\n\t"
+                     "ps_div %[y], %[one], %[y]\n\t"
+                     "ps_mul %[v], %[v], %[y]\n\t"
+                     "psq_lx %[y], %[hb2], %[off], 0, 0\n\t"
+                     "ps_mul %[v], %[v], %[y]\n\t"
+                     "psq_stx %[v], %[hb], %[off], 0, 0\n\t"
+                     "addi %[off], %[off], 8\n\t"
+                     "bdnz 1b\n\t"
+                     : EXP_SCRATCH, [v] "=&f"(v), [off] "+b"(off)
+                     : [hb] "b"(hb), [hb2] "b"(hb2), [pairs] "r"(pairs), [K] "b"(PS_K), [pow2] "b"(g_pow2), [tmp] "b"(tmp)
+                     : "ctr", "memory");
+}
+
+// softmax_c's second loop for 2 * pairs floats: xv[i] = exp_f(xv[i] - max_val), and the sum of them added up
+// one after the other, in the C's order. Returns that sum.
+static float softmax_exp_ps(float *xv, int pairs, float max_val) {
+    float tmp[2] __attribute__((aligned(8)));
+    double x, y, xc, mm, nn, r, p, t, k, magic, one, mx, sum;
+    int off = 0, i0, i1;
+    __asm__ volatile("psq_l %[magic], 24(%[K]), 0, 0\n\t"
+                     "psq_l %[one], 96(%[K]), 0, 0\n\t"
+                     "psq_l %[sum], 112(%[K]), 0, 0\n\t"
+                     "ps_merge00 %[mx], %[max], %[max]\n\t"
+                     "mtctr %[pairs]\n"
+                     "1:\n\t"
+                     "psq_lx %[x], %[xv], %[off], 0, 0\n\t"
+                     "ps_sub %[x], %[x], %[mx]\n\t"
+                     EXP_CORE
+                     "psq_stx %[y], %[xv], %[off], 0, 0\n\t"
+                     "fadds %[sum], %[sum], %[y]\n\t"
+                     "ps_merge11 %[t], %[y], %[y]\n\t"
+                     "fadds %[sum], %[sum], %[t]\n\t"
+                     "addi %[off], %[off], 8\n\t"
+                     "bdnz 1b\n\t"
+                     : EXP_SCRATCH, [mx] "=&f"(mx), [sum] "=&f"(sum), [off] "+b"(off)
+                     : [xv] "b"(xv), [max] "f"(max_val), [pairs] "r"(pairs), [K] "b"(PS_K), [pow2] "b"(g_pow2), [tmp] "b"(tmp)
+                     : "ctr", "memory");
+    return (float)sum;
+}
+
+// xv[i] /= d for 2 * pairs floats.
+static void div_ps(float *xv, int pairs, float d) {
+    double v, dd;
+    int off = 0;
+    __asm__ volatile("ps_merge00 %[dd], %[d], %[d]\n\t"
+                     "mtctr %[pairs]\n"
+                     "1:\n\t"
+                     "psq_lx %[v], %[xv], %[off], 0, 0\n\t"
+                     "ps_div %[v], %[v], %[dd]\n\t"
+                     "psq_stx %[v], %[xv], %[off], 0, 0\n\t"
+                     "addi %[off], %[off], 8\n\t"
+                     "bdnz 1b\n\t"
+                     : [v] "=&f"(v), [dd] "=&f"(dd), [off] "+b"(off)
+                     : [xv] "b"(xv), [d] "f"(d), [pairs] "r"(pairs)
+                     : "ctr", "memory");
+}
+
+// The largest |x| of 2 * pairs floats: max(a, m) is ps_sel on a - m.
+static float max_abs_ps(const float *x, int pairs) {
+    float out[2] __attribute__((aligned(8)));
+    double v, d, m;
+    int off = 0;
+    __asm__ volatile("ps_sub %[m], %[m], %[m]\n\t"
+                     "mtctr %[pairs]\n"
+                     "1:\n\t"
+                     "psq_lx %[v], %[x], %[off], 0, 0\n\t"
+                     "addi %[off], %[off], 8\n\t"
+                     "ps_abs %[v], %[v]\n\t"
+                     "ps_sub %[d], %[v], %[m]\n\t"
+                     "ps_sel %[m], %[d], %[v], %[m]\n\t"
+                     "bdnz 1b\n\t"
+                     "psq_st %[m], 0(%[out]), 0, 0\n\t"
+                     : [v] "=&f"(v), [d] "=&f"(d), [m] "=&f"(m), [off] "+b"(off)
+                     : [x] "b"(x), [pairs] "r"(pairs), [out] "b"(out)
+                     : "ctr", "memory");
+    return out[0] > out[1] ? out[0] : out[1];
+}
+
+// quantize_kv_c's second loop for 2 * pairs floats: x / d, rounded to nearest even, held to -127 .. 127, and
+// written as two int8 by psq_stx (GQR7 has to say s8: llm_forward sets it).
+static void quantize_kv_ps(const float *x, int pairs, float d, int8_t *q) {
+    double v, t, dd, magic, hi, lo;
+    int off = 0, qoff = 0;
+    __asm__ volatile("psq_l %[magic], 24(%[K]), 0, 0\n\t"
+                     "psq_l %[hi], 120(%[K]), 0, 0\n\t"
+                     "psq_l %[lo], 128(%[K]), 0, 0\n\t"
+                     "ps_merge00 %[dd], %[d], %[d]\n\t"
+                     "mtctr %[pairs]\n"
+                     "1:\n\t"
+                     "psq_lx %[v], %[x], %[off], 0, 0\n\t"
+                     "addi %[off], %[off], 8\n\t"
+                     "ps_div %[v], %[v], %[dd]\n\t"
+                     "ps_add %[v], %[v], %[magic]\n\t"
+                     "ps_sub %[v], %[v], %[magic]\n\t"
+                     "ps_sub %[t], %[hi], %[v]\n\t"
+                     "ps_sel %[v], %[t], %[v], %[hi]\n\t" // above 127: 127
+                     "ps_sub %[t], %[v], %[lo]\n\t"
+                     "ps_sel %[v], %[t], %[v], %[lo]\n\t" // below -127: -127
+                     "psq_stx %[v], %[q], %[qoff], 0, 7\n\t"
+                     "addi %[qoff], %[qoff], 2\n\t"
+                     "bdnz 1b\n\t"
+                     : [v] "=&f"(v), [t] "=&f"(t), [dd] "=&f"(dd), [magic] "=&f"(magic), [hi] "=&f"(hi), [lo] "=&f"(lo),
+                       [off] "+b"(off), [qoff] "+b"(qoff)
+                     : [x] "b"(x), [q] "b"(q), [d] "f"(d), [pairs] "r"(pairs), [K] "b"(PS_K)
+                     : "ctr", "memory");
+}
+#endif
+
+NO_FMA static void softmax(float *x, int size) {
+    NO_FMA_BODY
+#ifdef LLM_PS_EXP
+    if (size >= 2 && ((uintptr_t)x & 7) == 0) {
+        float max_val = x[0];
+        for (int i = 1; i < size; i++)
+            if (x[i] > max_val) max_val = x[i];
+        int pairs = size / 2;
+        init_pow2();
+        float sum = softmax_exp_ps(x, pairs, max_val);
+        if (size & 1) { // the last one of an odd number, after the pairs as in the C's order
+            x[size - 1] = exp_f(x[size - 1] - max_val);
+            sum += x[size - 1];
+        }
+        div_ps(x, pairs, sum);
+        if (size & 1) x[size - 1] /= sum;
+        return;
+    }
+#endif
+    softmax_c(x, size);
+}
+
+static void silu_mul(float *hb, const float *hb2, int n) {
+#ifdef LLM_PS_EXP
+    if (n % 2 == 0 && (((uintptr_t)hb | (uintptr_t)hb2) & 7) == 0) {
+        init_pow2();
+        silu_mul_ps(hb, hb2, n / 2);
+        return;
+    }
+#endif
+    silu_mul_c(hb, hb2, n);
+}
+
+static void quantize_kv(const float *x, int n, int8_t *q, float *scale) {
+#ifdef LLM_PS_EXP
+    if (n % 2 == 0 && ((uintptr_t)x & 7) == 0) {
+        float amax = max_abs_ps(x, n / 2);
+        float s = amax / 127.0f, d = s == 0.0f ? 1.0f : s;
+        *scale = s;
+        quantize_kv_ps(x, n / 2, d, q);
+        return;
+    }
+#endif
+    quantize_kv_c(x, n, q, scale);
+}
+
+int llm_check_ps_exp(int *total) {
+    *total = 0;
+#ifdef LLM_PS_EXP
+    enum { N = 384 };
+    static float a[N] __attribute__((aligned(8))), b[N] __attribute__((aligned(8))), h2[N] __attribute__((aligned(8)));
+    static const float sizes[] = {0.5f, 2.0f, 8.0f, 30.0f, 120.0f};
+    static const float ends[] = {0.0f, -0.0f, -87.0f, 87.0f, -87.00001f, 88.0f, 88.00001f, -88.5f, 300.0f, -300.0f};
+    int8_t qa[48], qb[48];
+    uint32_t seed = 2463534242u;
+    int bad = 0;
+    __asm__ volatile("mtspr 919, %0" : : "r"(GQR_S8));
+    for (int round = 0; round < 60; round++) {
+        float size = sizes[round % 5], sa, sb;
+        for (int i = 0; i < N; i++) {
+            seed = seed * 1664525u + 1013904223u;
+            a[i] = b[i] = ((float)(int)(seed >> 8 & 0xffff) - 32768.0f) / 32768.0f * size;
+            seed = seed * 1664525u + 1013904223u;
+            h2[i] = ((float)(int)(seed >> 8 & 0xffff) - 32768.0f) / 8192.0f;
+        }
+        for (unsigned i = 0; i < sizeof(ends) / sizeof(ends[0]); i++) a[3 + 5 * i] = b[3 + 5 * i] = ends[i];
+        int n = 2 + (round * 37) % (N - 1); // softmax over n values, even and odd
+        if (round % 3 == 0) {
+            silu_mul(a, h2, N);
+            silu_mul_c(b, h2, N);
+            n = N;
+        } else if (round % 3 == 1) {
+            softmax(a, n);
+            softmax_c(b, n);
+        } else {
+            quantize_kv(a, 48, qa, &sa);
+            quantize_kv_c(b, 48, qb, &sb);
+            bad += memcmp(qa, qb, 48) != 0 || memcmp(&sa, &sb, sizeof(float)) != 0;
+            (*total)++;
+            continue;
+        }
+        for (int i = 0; i < n; i++) bad += memcmp(&a[i], &b[i], sizeof(float)) != 0;
+        *total += n;
+    }
+    return bad;
+#else
+    return 0;
+#endif
 }
 
 float *llm_forward(LlmModel *m, int token, int pos) {
@@ -730,6 +1037,13 @@ float *llm_forward(LlmModel *m, int token, int pos) {
         prof_lap(pf, LLM_PROF_ROPE);
 
         uint32_t att_start = pf ? pf->last : 0; // for the profile's attention by position
+#ifdef GEKKO
+        // GQR7: load and store s8, unscaled. Set here, in every layer, and not once per token: a GPU matmul may
+        // block (GX_DrawDone), and libogc 3.2.1 brings a thread that blocked back with the GQRs it had when an
+        // interrupt last switched it out. With GQR7 lost, the loads below read the int8 keys as floats:
+        // garbage in Dolphin, an alignment exception on a real Wii. Nothing from here to the loads blocks.
+        __asm__ volatile("mtspr 919, %0" : : "r"(GQR_S8));
+#endif
         if (kv8) {
             for (int kh = 0; kh < p->n_kv_heads; kh++) {
                 size_t at = loff + (size_t)pos * kv_dim + kh * head_size, st = soff + (size_t)pos * p->n_kv_heads + kh;
@@ -741,13 +1055,6 @@ float *llm_forward(LlmModel *m, int token, int pos) {
 
         // multihead attention (sqrtf is a software loop on the Wii, and errno keeps GCC from hoisting it)
         float sqrt_hs = sqrtf(head_size);
-#ifdef GEKKO
-        // GQR7: load s8, unscaled. Set here, in every layer, and not once per token: a GPU matmul may block
-        // (GX_DrawDone), and libogc 3.2.1 brings a thread that blocked back with the GQRs it had when an
-        // interrupt last switched it out. With GQR7 lost, the loads below read the int8 keys as floats:
-        // garbage in Dolphin, an alignment exception on a real Wii. Nothing from here to the loads blocks.
-        if (ps_attn) __asm__ volatile("mtspr 919, %0" : : "r"(GQR_S8));
-#endif
         for (int h = 0; h < p->n_heads; h++) {
             int kh = h / kv_mul;
             float *q = m->q + h * head_size;
