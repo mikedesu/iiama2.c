@@ -452,23 +452,34 @@ static inline void axpy_s8(float *xb, const int8_t *v, float a, int octets) {
 }
 #endif
 
+#ifdef GEKKO
+// Two rows of an int8 matrix times x: r0 and r1 are the rows' weights, s0 and s1 their group scales. The rows
+// need not be next to each other, and each gets what it would get alone (GQR7 has to say s8).
+static inline void q8_rows2(const int8_t *r0, const int8_t *r1, const float *s0, const float *s1, const float *x,
+                            int groups, int gs, float *out0, float *out1) {
+    float acc[8] __attribute__((aligned(8)));
+    float val0 = 0.0f, val1 = 0.0f;
+    for (int g = 0; g < groups; g++) {
+        q8_group2(r0 + g * gs, r1 + g * gs, x + g * gs, gs / 4, acc);
+        val0 += ((acc[0] + acc[1]) + (acc[2] + acc[3])) * s0[g];
+        val1 += ((acc[4] + acc[5]) + (acc[6] + acc[7])) * s1[g];
+    }
+    *out0 = val0;
+    *out1 = val1;
+}
+#endif
+
 static void matmul_q8(float *xout, const float *x, const int8_t *w, const float *s, int n, int d, int gs) {
 #ifdef GEKKO
     // paired loads of x want 8-byte alignment; malloc gives it, and groups keep it when gs % 4 == 0
     if (gs % 4 == 0 && ((uintptr_t)x & 7) == 0) {
         int groups = n / gs;
-        float acc[8] __attribute__((aligned(8)));
         __asm__ volatile("mtspr 919, %0" : : "r"(GQR_S8)); // GQR7: load s8, unscaled
         for (int i = 0; i < d; i += 2) {
             int i1 = i + 1 < d ? i + 1 : i; // an odd last row goes through twice
-            const int8_t *r0 = w + (size_t)i * n, *r1 = w + (size_t)i1 * n;
-            const float *s0 = s + (size_t)i * groups, *s1 = s + (size_t)i1 * groups;
-            float val0 = 0.0f, val1 = 0.0f;
-            for (int g = 0; g < groups; g++) {
-                q8_group2(r0 + g * gs, r1 + g * gs, x + g * gs, gs / 4, acc);
-                val0 += ((acc[0] + acc[1]) + (acc[2] + acc[3])) * s0[g];
-                val1 += ((acc[4] + acc[5]) + (acc[6] + acc[7])) * s1[g];
-            }
+            float val0, val1;
+            q8_rows2(w + (size_t)i * n, w + (size_t)i1 * n, s + (size_t)i * groups, s + (size_t)i1 * groups, x, groups, gs,
+                     &val0, &val1);
             xout[i] = val0;
             xout[i1] = val1;
         }
@@ -575,6 +586,25 @@ static void rescore(LlmModel *m, const float *x, LlmProfile *pf) {
     for (int i = k; i < V; i++)
         if (v[i] > v[h[0]]) { h[0] = i; sift_down(h, k, v, 0); }
     prof_lap(pf, LLM_PROF_TOPK);
+#ifdef GEKKO
+    // Two of the rows at a time. One at a time, row_dot would send each row through the pair's loop twice.
+    if (m->dtype == LLM_DTYPE_Q8 && m->gs % 4 == 0 && ((uintptr_t)x & 7) == 0) {
+        int n = m->c.dim, groups = n / m->gs;
+        const int8_t *q = m->cls.q;
+        const float *s = m->cls.s;
+        __asm__ volatile("mtspr 919, %0" : : "r"(GQR_S8)); // GQR7: load s8, unscaled
+        for (int i = 0; i < k; i += 2) {
+            int a = h[i], b = h[i + 1 < k ? i + 1 : i];
+            float va, vb;
+            q8_rows2(q + (size_t)a * n, q + (size_t)b * n, s + (size_t)a * groups, s + (size_t)b * groups, x, groups, m->gs,
+                     &va, &vb);
+            m->logits[a] = va;
+            m->logits[b] = vb;
+        }
+        prof_lap(pf, LLM_PROF_RECOMPUTE);
+        return;
+    }
+#endif
     for (int i = 0; i < k; i++) m->logits[h[i]] = row_dot(m, &m->cls, h[i], x, m->c.dim);
     prof_lap(pf, LLM_PROF_RECOMPUTE);
 }
